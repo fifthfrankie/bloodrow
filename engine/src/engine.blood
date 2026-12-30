@@ -1,0 +1,2167 @@
+namespace bloodrow
+
+pub struct IndexKey { v: Value, id: i64 }
+
+impl Ord for IndexKey {
+    fn cmp(a: IndexKey, b: IndexKey) -> Ordering {
+        let o = order(a.v, b.v)
+        if o is .Equal { a.id.cmp(b.id) } else { o }
+    }
+    fn unordered(_v: IndexKey) -> bool { false }
+}
+
+/// After opening a file, `keys` stay unbuilt and empty until `asks`, the queries that wanted them, make it worthwhile.
+/// A column's own UNIQUE rule is a unique index with no name.
+pub struct Index { name: str, col: u64, unique: bool, built: bool, keys: std.BTreeSet<IndexKey>, asks: u64 = 0 }
+
+pub struct Table {
+    name: str
+    cols: Vec<ColDef>
+    /// The INTEGER PRIMARY KEY column. Without one, rows get a hidden key.
+    pk: Option<u64>
+    rows: std.BTreeMap<i64, Vec<Value>>
+    indexes: Vec<Index>
+    not_null: Vec<bool> = []
+    defaults: Vec<Option<Value>> = []
+    checks: Vec<str> = []
+    fks: Vec<ForeignKey> = []
+}
+
+enum Undo {
+    Row { table: u64, id: i64, old: Option<Vec<Value>> }
+    Table
+    Index { table: u64 }
+    /// One table, in a list because a whole table here would make every undo step bigger, and updates slower.
+    Drop { at: u64, t: Vec<Table> }
+}
+
+/// One connection's database, held in memory. `redo` is what the open transaction has yet to log.
+pub struct Db {
+    tables: Vec<Table> = []
+    undo: Vec<Undo> = []
+    redo: std.bytes.Bytes = std.bytes.Bytes.new()
+    in_tx: bool = false
+    /// Row changes in the file since its tables were last packed, to tell when it is worth packing again.
+    loose: u64 = 0
+    /// The bytes those changes take, and the bytes of the packed tables.
+    loose_bytes: u64 = 0
+    packed_bytes: u64 = 0
+    /// Where the running statement's subqueries start among `tables`. They go when it ends.
+    base: u64 = 0
+    /// Where the damaged end of the file was kept, if opening had to cut one off.
+    cut: Option<str> = .None
+}
+
+pub const OP_PUT: u8 = 1
+pub const OP_DEL: u8 = 2
+pub const OP_TABLE: u8 = 3
+pub const OP_INDEX: u8 = 4
+/// Starts the packed tables, so that even an empty database has some.
+pub const OP_BASE: u8 = 5
+pub const OP_ROWS: u8 = 6
+pub const OP_DROP: u8 = 7
+pub const OP_NOTNULL: u8 = 8
+pub const OP_DEFAULT: u8 = 9
+pub const OP_CHECK: u8 = 10
+pub const OP_FK: u8 = 11
+pub const OP_UNIQUE_INDEX: u8 = 12
+
+// ---------- changing rows ----------
+
+/// Sets or removes one row, keeps the indexes in step and returns what was there.
+pub fn Table.set(mut t: Table, id: i64, move row: Option<Vec<Value>>) -> Option<Vec<Value>> {
+    let old: Option<Vec<Value>> = match move row {
+        .Some(r) => t.rows.replace(id, move r),
+        .None => t.rows.remove(id),
+    }
+    let now = t.rows.get_view(id)
+    for ix in mut t.indexes {
+        if !ix.built { continue }
+        // Most updates leave the indexed value alone, and then the index has nothing to do.
+        if old is .Some(o) && now is .Some(n) && order(o[ix.col], n[ix.col]) is .Equal { continue }
+        if old is .Some(o) { let _ = ix.keys.remove(IndexKey { v: o[ix.col].clone(), id }) }
+        if now is .Some(n) { let _ = ix.keys.insert(IndexKey { v: n[ix.col].clone(), id }) }
+    }
+    old
+}
+
+pub fn put_row(mut out: std.bytes.Bytes, table: u64, id: i64, row: Vec<Value>) {
+    out.push_byte(OP_PUT)
+    out.push_u32_le(table.to_u32())
+    out.push_u64_le(id.to_u64())
+    for v in row { put_value(mut out, v) }
+}
+
+fn Db.write(mut db: Db, table: u64, id: i64, move row: Option<Vec<Value>>) {
+    if row is .Some(r) {
+        put_row(mut db.redo, table, id, r)
+    } else {
+        db.redo.push_byte(OP_DEL)
+        db.redo.push_u32_le(table.to_u32())
+        db.redo.push_u64_le(id.to_u64())
+    }
+    let old = db.tables[table].set(id, move row)
+    db.undo.push(.Row { table, id, old })
+}
+
+/// Undoes everything after `mark`, newest first.
+fn Db.unwind(mut db: Db, mark: u64) {
+    while db.undo.len() > mark {
+        let .Ok(u) = (try db.undo.pop()) else { return }
+        match move u {
+            .Row { table, id, old } => { let _ = db.tables[table].set(id, move old) }
+            .Table => { let _ = try db.tables.pop() }
+            .Index { table } => { let _ = try db.tables[table].indexes.pop() }
+            .Drop { at, t } => for one in move t { let _ = try db.tables.insert(at, move one) },
+        }
+    }
+}
+
+pub fn put_table(mut out: std.bytes.Bytes, t: Table) {
+    out.push_byte(OP_TABLE)
+    put_str(mut out, t.name)
+    out.push_u32_le((t.pk ?? std.u32.MAX.to_u64()).to_u32())
+    out.push_u32_le(t.cols.len().to_u32())
+    for c in t.cols {
+        out.push_byte(match c.ty { .Integer => 0, .Real => 1, .Text => 2 })
+        put_str(mut out, c.name)
+    }
+}
+
+pub fn put_index(mut out: std.bytes.Bytes, table: u64, name: str, col: u64, unique: bool) {
+    out.push_byte(if unique { OP_UNIQUE_INDEX } else { OP_INDEX })
+    out.push_u32_le(table.to_u32())
+    out.push_u32_le(col.to_u32())
+    put_str(mut out, name)
+}
+
+/// Writes the schema rules of one table: NOT NULL, DEFAULT, CHECK and FOREIGN KEY.
+pub fn put_constraints(mut out: std.bytes.Bytes, table: u64, t: Table) {
+    for i in 0..t.cols.len() {
+        if t.not_null[i] {
+            out.push_byte(OP_NOTNULL)
+            out.push_u32_le(table.to_u32())
+            out.push_u32_le(i.to_u32())
+        }
+        if t.defaults[i] is .Some(v) {
+            out.push_byte(OP_DEFAULT)
+            out.push_u32_le(table.to_u32())
+            out.push_u32_le(i.to_u32())
+            put_value(mut out, v)
+        }
+    }
+    for text in t.checks {
+        out.push_byte(OP_CHECK)
+        out.push_u32_le(table.to_u32())
+        put_str(mut out, text)
+    }
+    for f in t.fks {
+        out.push_byte(OP_FK)
+        out.push_u32_le(table.to_u32())
+        out.push_u32_le(f.col.to_u32())
+        put_str(mut out, f.to_table)
+        put_str(mut out, f.to_col)
+    }
+}
+
+fn Table.keys_of(t: Table, col: u64) -> std.BTreeSet<IndexKey> {
+    let keys: std.BTreeSet<IndexKey> = std.BTreeSet.new()
+    // Adding in order is quicker than adding at random, by more than the sort costs.
+    let all: Vec<IndexKey> = Vec.with_capacity(t.rows.len())
+    t.rows.for_each { id, r => all.push(IndexKey { v: r[col].clone(), id }) }
+    all.sort_unstable()
+    for k in move all { let _ = keys.insert(move k) }
+    keys
+}
+
+/// Building an index costs about as much as reading the table 16 times, so the first few questions do without.
+const ASKS: u64 = 4
+
+/// Builds the waiting indexes this condition could use, `now` or once enough queries have asked.
+fn Table.build_for(mut t: Table, side: u64, e: Expr, now: bool) {
+    let col: Option<u64> = .None
+    match e {
+        .Call { f, args } => if (f == .In || f == .Among) && args[0] is .Col { side: s, i } && s == side { col = .Some(i) },
+        .Bin { op, a, b } => {
+            if op == .And || op == .Or { t.build_for(side, a, now); t.build_for(side, b, now); return }
+            if !(op == .Eq || op == .Lt || op == .Le || op == .Gt || op == .Ge) { return }
+            if a is .Col { side: s, i } && s == side && usable(b, side) { col = .Some(i) }
+            else if b is .Col { side: s, i } && s == side && usable(a, side) { col = .Some(i) }
+        }
+        _ => {}
+    }
+    let .Some(c) = col else { return }
+    for k in 0..t.indexes.len() {
+        if t.indexes[k].col != c || t.indexes[k].built { continue }
+        t.indexes[k].asks += 1
+        if now || t.indexes[k].asks > ASKS { t.build(k) }
+    }
+}
+
+fn Table.build(mut t: Table, k: u64) {
+    if t.indexes[k].built { return }
+    t.indexes[k].keys = t.keys_of(t.indexes[k].col)
+    t.indexes[k].built = true
+}
+
+// ---------- names ----------
+
+fn Db.table(db: Db, name: str) -> u64 fails { SqlError } {
+    for i in 0..db.tables.len() { if same(db.tables[i].name, name) { return i } }
+    fail err("no such table: $name")
+}
+
+fn Table.col(t: Table, name: str) -> u64 fails { SqlError } {
+    for i in 0..t.cols.len() { if same(t.cols[i].name, name) { return i } }
+    fail err("no such column: $name")
+}
+
+struct Aggregate { f: AggFn, arg: Expr, distinct: bool }
+
+/// What names mean in one statement: the tables on each side, and whether aggregates are allowed.
+struct Scope { tables: Vec<u64>, names: Vec<str>, aggs: Vec<Aggregate>, grouped: bool }
+
+fn bind(db: Db, mut sc: Scope, move e: Expr) -> Expr fails { SqlError } {
+    match move e {
+        .Name { table, name } => {
+            let found: Option<Expr> = .None
+            for side in 0..sc.tables.len() {
+                let t = db.tables[sc.tables[side]]
+                if !table.is_empty() && !same(sc.names[side], table) { continue }
+                for i in 0..t.cols.len() {
+                    if same(t.cols[i].name, name) {
+                        if found.is_some() { fail err("ambiguous column: $name") }
+                        found = .Some(.Col { side, i })
+                        break  // a subquery can have two columns of one name: the first counts
+                    }
+                }
+            }
+            let .Some(c) = move found else { fail err("no such column: $name") }
+            c
+        }
+        .Not(x) => .Not(bind(db, mut sc, move x)?),
+        .Neg(x) => .Neg(bind(db, mut sc, move x)?),
+        .IsNull { e: x, negated } => .IsNull { e: bind(db, mut sc, move x)?, negated },
+        .Bin { op, a, b } => {
+            let l = bind(db, mut sc, move a)?
+            let r = bind(db, mut sc, move b)?
+            .Bin { op, a: move l, b: move r }
+        }
+        .Call { f, args } => {
+            let list: Option<u64> = if f == .In && args[1] is .Sub { at, .. } && args.len() == 2 { .Some(at) } else { .None }
+            if list is .Some(at) && args[1] is .Sub { want: .List, .. } {
+                let t = db.tables[db.base + at]
+                if t.cols.len() != 1 { fail err("a subquery after IN must select one column") }
+                let vals: Vec<Value> = Vec.with_capacity(t.rows.len())
+                t.rows.for_each { _id, row => vals.push(row[0].clone()) }
+                vals.sort()
+                let all: Vec<Expr> = [bind(db, mut sc, args[0].clone())?]
+                for v in move vals { all.push(.Lit(move v)) }
+                return .Call { f: .Among, args: all }
+            }
+            let all: Vec<Expr> = []
+            for v in move args { all.push(bind(db, mut sc, move v)?) }
+            .Call { f, args: all }
+        }
+        .Agg { f, arg, distinct } => {
+            if !sc.grouped { fail err("an aggregate is not allowed here") }
+            sc.grouped = false
+            let inner = bind(db, mut sc, move arg)?
+            sc.grouped = true
+            for i in 0..sc.aggs.len() {
+                if sc.aggs[i].f == f && sc.aggs[i].distinct == distinct && alike(sc.aggs[i].arg, inner) { return .AggRef(i) }
+            }
+            sc.aggs.push(Aggregate { f, arg: move inner, distinct })
+            .AggRef(sc.aggs.len() - 1)
+        }
+        .Sub { at, want } => {
+            let t = db.tables[db.base + at]
+            if want == .Any { return .Lit(.Int(if t.rows.is_empty() { 0 } else { 1 })) }
+            if t.cols.len() != 1 { fail err("a subquery used as a value must select one column") }
+            let first: Option<(i64, Vec<Value>)> = t.rows.first_key_value_cloned()
+            .Lit(if first is .Some(kv) { kv.1[0].clone() } else { .Null })
+        }
+        .Window(_) => fail err("a window function can only be used in SELECT and ORDER BY"),
+        other => move other,
+    }
+}
+
+/// Whether two expressions are written the same.
+fn alike(a: Expr, b: Expr) -> bool {
+    match (a, b) {
+        // 2 and 2.0 are equal, but dividing by them is not the same.
+        (.Lit(x), .Lit(y)) => order(x, y) is .Equal && (x is .Real(_)) == (y is .Real(_)),
+        (.Call { f, args: v }, .Call { f: g, args: w }) => {
+            if f != g || v.len() != w.len() { return false }
+            for i in 0..v.len() { if !alike(v[i], w[i]) { return false } }
+            true
+        }
+        (.Col { side: s, i }, .Col { side: t, i: k }) => s == t && i == k,
+        (.AggRef(i), .AggRef(k)) => i == k,
+        (.Sub { at: i, want: x }, .Sub { at: k, want: y }) => i == k && x == y,
+        (.Name { table: s, name: a }, .Name { table: t, name: b }) => same(s, t) && same(a, b),
+        (.Agg { f, arg: x, distinct: d }, .Agg { f: g, arg: y, distinct: c }) => f == g && d == c && alike(x, y),
+        (.Not(x), .Not(y)) => alike(x, y),
+        (.Neg(x), .Neg(y)) => alike(x, y),
+        (.IsNull { e: x, negated: n }, .IsNull { e: y, negated: m }) => n == m && alike(x, y),
+        (.Bin { op: o, a: x, b: y }, .Bin { op: p, a: z, b: w }) => o == p && alike(x, z) && alike(y, w),
+        _ => false,
+    }
+}
+
+/// Swaps the two sides of a join in a bound expression.
+fn flipped(move e: Expr) -> Expr {
+    match move e {
+        .Col { side, i } => .Col { side: 1 - side, i },
+        .Not(x) => .Not(flipped(move x)),
+        .Neg(x) => .Neg(flipped(move x)),
+        .IsNull { e: x, negated } => .IsNull { e: flipped(move x), negated },
+        .Bin { op, a, b } => .Bin { op, a: flipped(move a), b: flipped(move b) },
+        .Call { f, args } => .Call { f, args: flip_all(move args) },
+        other => move other,
+    }
+}
+
+fn has_agg(e: Expr) -> bool { has(e, false) }
+
+/// Whether the expression uses an aggregate, or a window function.
+fn has(e: Expr, window: bool) -> bool {
+    match e {
+        .Agg { .. } => !window,
+        .Window(_) => window,
+        .Not(x) => has(x, window),
+        .Neg(x) => has(x, window),
+        .IsNull { e: x, .. } => has(x, window),
+        .Bin { a, b, .. } => has(a, window) || has(b, window),
+        .Call { args, .. } => { for v in args { if has(v, window) { return true } }; false }
+        _ => false,
+    }
+}
+
+/// Outside an aggregate, a grouped query may only use what it groups by.
+fn check_grouped(e: Expr, group: Vec<Expr>) fails { SqlError } {
+    for g in group { if alike(e, g) { return } }
+    match e {
+        .Col { .. } => fail err("a column must be in GROUP BY or inside an aggregate"),
+        .Not(x) => check_grouped(x, group)?,
+        .Neg(x) => check_grouped(x, group)?,
+        .IsNull { e: x, .. } => check_grouped(x, group)?,
+        .Bin { a, b, .. } => { check_grouped(a, group)?; check_grouped(b, group)? }
+        .Call { args, .. } => for v in args { check_grouped(v, group)? },
+        _ => {}
+    }
+}
+
+/// Whether the expression reads the given side.
+fn reads(e: Expr, side: u64) -> bool {
+    match e {
+        .Col { side: s, .. } => s == side,
+        .Not(x) => reads(x, side),
+        .Neg(x) => reads(x, side),
+        .IsNull { e: x, .. } => reads(x, side),
+        .Bin { a, b, .. } => reads(a, side) || reads(b, side),
+        .Call { args, .. } => { for v in args { if reads(v, side) { return true } }; false }
+        _ => false,
+    }
+}
+
+// ---------- evaluating ----------
+
+/// One row from each side, plus the group's results. Unused parts are empty.
+struct Env { l: view Vec<Value>, r: view Vec<Value>, g: view Vec<Value> }
+
+/// Columns and constants without copying them.
+fn peek(e: Expr, env: Env) -> Option<view Value> {
+    match e {
+        .Lit(v) => .Some(v),
+        .Col { side, i } => if side == 0 { .Some(env.l[i]) } else { .Some(env.r[i]) },
+        .AggRef(i) => .Some(env.g[i]),
+        _ => .None,
+    }
+}
+
+fn compare(op: Op, a: Value, b: Value) -> Option<bool> fails { SqlError } {
+    if a is .Null || b is .Null { return .None }
+    if (a is .Text(_)) != (b is .Text(_)) { fail err("cannot compare text with a number") }
+    let o = order(a, b)
+    .Some(match op {
+        .Eq => o is .Equal,
+        .Ne => !(o is .Equal),
+        .Lt => o is .Less,
+        .Le => !(o is .Greater),
+        .Gt => o is .Greater,
+        _ => !(o is .Less),
+    })
+}
+
+fn is_arith(op: Op) -> bool { op == .Add || op == .Sub || op == .Mul || op == .Div || op == .Mod }
+
+/// SQL truth: .None is unknown.
+fn truth(e: Expr, env: Env) -> Option<bool> fails { SqlError } {
+    match e {
+        .Bin { op, a, b } => {
+            if op == .And || op == .Or {
+                let stop = op == .Or
+                let x = truth(a, env)?
+                if x is .Some(v) && v == stop { return .Some(stop) }
+                let y = truth(b, env)?
+                if y is .Some(v) && v == stop { return .Some(stop) }
+                if x.is_none() || y.is_none() { return .None }
+                return .Some(!stop)
+            }
+            if is_arith(op) { return as_truth(eval(e, env)?)? }
+            let x = peek(a, env)
+            let y = peek(b, env)
+            if x is .Some(p) {
+                if y is .Some(q) { return test2(op, p, q)? }
+                let q = eval(b, env)?
+                return test2(op, p, q)?
+            }
+            let p = eval(a, env)?
+            if y is .Some(q) { return test2(op, p, q)? }
+            let q = eval(b, env)?
+            test2(op, p, q)?
+        }
+        .Not(x) => { let v = truth(x, env)?; if v is .Some(b) { .Some(!b) } else { .None } }
+        .IsNull { e: x, negated } => {
+            let p = peek(x, env)
+            let is_null = if p is .Some(v) { v is .Null } else { eval(x, env)? is .Null }
+            .Some(is_null != negated)
+        }
+        .Call { f, args } => {
+            if f != .In && f != .Among { return as_truth(eval(e, env)?)? }
+            let v = eval(args[0], env)?
+            if f == .Among { return among(v, args)? }
+            let unsure = false
+            for one in args[1..args.len()] {
+                let hit = if peek(one, env) is .Some(w) { compare(.Eq, v, w)? } else { compare(.Eq, v, eval(one, env)?)? }
+                if hit.is_none() { unsure = true }
+                if hit is .Some(yes) && yes { return .Some(true) }
+            }
+            if unsure { .None } else { .Some(false) }
+        }
+        _ => as_truth(eval(e, env)?)?,
+    }
+}
+
+/// IN over a sorted list, where any NULLs come first.
+fn among(v: Value, args: Vec<Expr>) -> Option<bool> fails { SqlError } {
+    let n = args.len()
+    if n == 1 { return .Some(false) }
+    if v is .Null { return .None }
+    let none: Vec<Value> = []
+    let env = Env { l: none, r: none, g: none }
+    // The last value shows whether this is a list of text or of numbers.
+    if peek(args[n - 1], env) is .Some(w) { let _ = compare(.Eq, v, w)? }
+    let lo: u64 = 1
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let c = if peek(args[mid], env) is .Some(w) { order(w, v) } else { Ordering.Equal }
+        if c is .Equal { return .Some(true) }
+        if c is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if args[1] is .Lit(.Null) { .None } else { .Some(false) }
+}
+
+fn test2(op: Op, a: Value, b: Value) -> Option<bool> fails { SqlError } {
+    if op != .Like { return compare(op, a, b)? }
+    match (a, b) {
+        (.Text(s), .Text(p)) => .Some(like(s, p)),
+        (.Null, _) => .None,
+        (_, .Null) => .None,
+        _ => fail err("LIKE needs text"),
+    }
+}
+
+fn as_truth(v: Value) -> Option<bool> fails { SqlError } {
+    match v {
+        .Null => .None,
+        .Int(x) => .Some(x != 0),
+        .Real(x) => .Some(x != 0.0),
+        .Text(_) => fail err("text is not a condition"),
+    }
+}
+
+/// % is any run and _ is any one character. ASCII case is ignored.
+pub fn like(s: [u8], p: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<u64> = .None
+    let resume: u64 = 0
+    while i < s.len() {
+        if j < p.len() && p[j] == '%' {
+            star = .Some(j)
+            resume = i
+            j += 1
+        } else if j < p.len() && (p[j] == '_' || lower(p[j]) == lower(s[i])) {
+            i = if p[j] == '_' { next_char(s, i) } else { i + 1 }
+            j += 1
+        } else if star is .Some(k) {
+            resume = next_char(s, resume)
+            i = resume
+            j = k + 1
+        } else {
+            return false
+        }
+    }
+    while j < p.len() && p[j] == '%' { j += 1 }
+    j == p.len()
+}
+
+priv fn next_char(s: [u8], i: u64) -> u64 {
+    let k = i + 1
+    while k < s.len() && s[k] >= 128 && s[k] < 192 { k += 1 }
+    k
+}
+
+fn arith(op: Op, a: Value, b: Value) -> Value fails { SqlError } {
+    match (a, b) {
+        (.Null, _) => .Null,
+        (_, .Null) => .Null,
+        (.Int(x), .Int(y)) => {
+            let r: Option<i64> = match op {
+                .Add => try std.i64.checked_add(x, y),
+                .Sub => try std.i64.checked_sub(x, y),
+                .Mul => try std.i64.checked_mul(x, y),
+                .Mod => { if y == 0 { return .Null }; if y == -1 { .Some(0) } else { .Some(x % y) } }
+                _ => { if y == 0 { return .Null }; try std.i64.checked_div(x, y) }
+            }
+            let .Some(v) = r else { fail err("integer overflow") }
+            .Int(v)
+        }
+        _ => {
+            if op == .Mod { fail err("% needs whole numbers") }
+            let x = as_real(a)?
+            let y = as_real(b)?
+            let v = match op { .Add => x + y, .Sub => x - y, .Mul => x * y, _ => { if y == 0.0 { return .Null }; x / y } }
+            if !v.is_finite() { fail err("number out of range") }
+            .Real(v)
+        }
+    }
+}
+
+fn as_real(v: Value) -> f64 fails { SqlError } {
+    match v { .Int(x) => x.to_f64(), .Real(x) => x, _ => fail err("arithmetic needs numbers") }
+}
+
+fn eval(e: Expr, env: Env) -> Value fails { SqlError } {
+    let p = peek(e, env)
+    if p is .Some(v) { return v.to_owned() }
+    match e {
+        .Neg(x) => { let v = eval(x, env)?; arith(.Sub, .Int(0), v)? }
+        .Bin { op, a, b } => {
+            if is_arith(op) {
+                let x = eval(a, env)?
+                let y = eval(b, env)?
+                return arith(op, x, y)?
+            }
+            truth_value(truth(e, env)?)
+        }
+        .Call { f, args } => match f {
+            .In | .Among => truth_value(truth(e, env)?),
+            .Case => {
+                let k: u64 = 0
+                while k + 1 < args.len() && !(truth(args[k], env)? ?? false) { k += 2 }
+                eval(if k + 1 < args.len() { args[k + 1] } else { args[k] }, env)?
+            }
+            .Round => round_to(eval(args[0], env)?, if args.len() > 1 { eval(args[1], env)? } else { .Int(0) })?,
+            .Substr => substr(eval(args[0], env)?, eval(args[1], env)?, if args.len() > 2 { eval(args[2], env)? } else { .Int(std.i64.MAX) })?,
+        },
+        _ => truth_value(truth(e, env)?),
+    }
+}
+
+/// Rounds to `places` decimals, halves away from zero, judging the number's exact value: 2.675 is stored
+/// a hair under, so it gives 2.67.
+fn round_to(move v: Value, move places: Value) -> Value fails { SqlError } {
+    if v is .Null || places is .Null { return .Null }
+    let .Int(n) = places else { fail err("ROUND needs a whole number of decimals") }
+    let x = as_real(v)?
+    // shortcut: leaves the number alone past 22 decimals, where powers of ten stop being exact
+    if n > 22 { return .Real(x) }
+    let p: f64 = 1.0
+    for _i in 0..std.num.max(n, 0) { p = p * 10.0 }
+    let a = x.abs()
+    let m = a * p
+    // Past this there is nothing left to round.
+    if m >= 4503599627370496.0 { return .Real(x) }
+    let whole = m.floor()
+    // `m` was itself rounded, so on what looks like a half the lost part decides.
+    let half = m - whole - 0.5
+    if half > 0.0 || half == 0.0 && lost(a, p, m) >= 0.0 { whole = whole + 1.0 }
+    let r = whole / p
+    .Real(if x < 0.0 && r > 0.0 { -r } else { r })
+}
+
+/// What rounding took from a * b to give `m`, exactly.
+fn lost(a: f64, b: f64, m: f64) -> f64 {
+    let s = a * 134217729.0
+    let ah = s - (s - a)
+    let al = a - ah
+    let t = b * 134217729.0
+    let bh = t - (t - b)
+    let bl = b - bh
+    ((ah * bh - m) + ah * bl + al * bh) + al * bl
+}
+
+/// SQLite's rules: counted in characters from 1, or from the end when `start` is negative. A negative
+/// `count` takes the characters before `start`.
+fn substr(move v: Value, move start: Value, move count: Value) -> Value fails { SqlError } {
+    if v is .Null || start is .Null || count is .Null { return .Null }
+    let .Text(s) = v else { fail err("SUBSTR needs text") }
+    let .Int(at) = start else { fail err("SUBSTR needs whole numbers") }
+    let .Int(n) = count else { fail err("SUBSTR needs whole numbers") }
+    let far: i64 = 1 << 40
+    at = std.num.min(std.num.max(at, -far), far)
+    n = std.num.min(std.num.max(n, -far), far)
+    let b: [u8] = s
+    if at < 0 {
+        let chars: i64 = 0
+        let i: u64 = 0
+        while i < b.len() { i = next_char(b, i); chars += 1 }
+        at += chars
+        if at < 0 { n = if n < 0 { 0 } else { n + at }; at = 0 }
+    } else if at > 0 { at -= 1 } else if n > 0 { n -= 1 }
+    if n < 0 { n = if n < -at { at } else { -n }; at -= n }
+    let from: u64 = 0
+    while at > 0 && from < b.len() { from = next_char(b, from); at -= 1 }
+    let to = from
+    while n > 0 && to < b.len() { to = next_char(b, to); n -= 1 }
+    .Text(s[from..to].clone())
+}
+
+fn truth_value(t: Option<bool>) -> Value {
+    match t { .None => .Null, .Some(b) => if b { .Int(1) } else { .Int(0) } }
+}
+
+// ---------- finding rows ----------
+
+/// The cheapest way found to reach the rows a condition allows. The condition is still checked.
+struct Access {
+    empty: bool = false
+    keyed: bool = false
+    lo: i64 = std.i64.MIN
+    hi: i64 = std.i64.MAX
+    index: Option<u64> = .None
+    /// A column that must equal `v` but has no index.
+    plain: Option<u64> = .None
+    v: Value = .Null
+    /// The only rows worth checking, in key order.
+    ids: Option<Vec<i64>> = .None
+}
+
+fn narrow(mut acc: Access, t: Table, side: u64, e: Expr, env: Env) fails { SqlError } {
+    let .Bin { op, a, b } = e else { return }
+    if op == .And {
+        narrow(mut acc, t, side, a, env)?
+        narrow(mut acc, t, side, b, env)?
+        return
+    }
+    if !(op == .Eq || op == .Lt || op == .Le || op == .Gt || op == .Ge) { return }
+    if a is .Col { side: s, i } && s == side && usable(b, side) {
+        narrow_by(mut acc, t, i, op, eval(b, env)?)
+    } else if b is .Col { side: s, i } && s == side && usable(a, side) {
+        let turned: Op = match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => .Eq }
+        narrow_by(mut acc, t, i, turned, eval(a, env)?)
+    }
+}
+
+/// Known before any table is read.
+fn fixed(e: Expr) -> bool { !reads(e, 0) && !reads(e, 1) }
+
+struct Stop {}
+
+/// The best way into a statement's first table.
+fn Table.reach(mut t: Table, filter: Option<Expr>) -> Access fails { SqlError } {
+    let acc = Access {}
+    let .Some(f) = filter else { return acc }
+    t.build_for(0, f, false)
+    let none: Vec<Value> = []
+    narrow(mut acc, t, 0, f, Env { l: none, r: none, g: none })?
+    if acc.empty || acc.keyed || acc.index.is_some() { return acc }
+    // Going through an index costs several times more per row than reading straight on, so only for a small share.
+    let most = t.rows.len() / 16 + 64
+    let ids = t.picks(f, most)
+    if ids.is_none() { ids = t.span(f, most) }
+    if move ids is .Some(v) {
+        v.sort()
+        let once: Vec<i64> = Vec.with_capacity(v.len())
+        for i in 0..v.len() { if i == 0 || v[i] != v[i - 1] { once.push(v[i]) } }
+        acc.ids = .Some(move once)
+    }
+    acc
+}
+
+/// The rows an OR or IN over keys and indexes can match, unless there are more than `most` or no way to tell.
+fn Table.picks(t: Table, e: Expr, most: u64) -> Option<Vec<i64>> {
+    match e {
+        .Bin { op, a, b } => {
+            if op == .And {
+                let x = t.picks(a, most)
+                return if x.is_some() { move x } else { t.picks(b, most) }
+            }
+            if op == .Or {
+                let x = t.picks(a, most)
+                let .Some(all) = move x else { return .None }
+                let y = t.picks(b, most)
+                let .Some(more) = move y else { return .None }
+                for id in more { all.push(id) }
+                return if all.len() > most { .None } else { .Some(move all) }
+            }
+            if op != .Eq { return .None }
+            let all: Vec<i64> = []
+            if a is .Col { side: 0, i } && fixed(b) { if t.equal_to(i, b, most, mut all) { return .Some(move all) } }
+            else if b is .Col { side: 0, i } && fixed(a) { if t.equal_to(i, a, most, mut all) { return .Some(move all) } }
+            .None
+        }
+        .Call { f, args } => {
+            if f != .In && f != .Among { return .None }
+            let .Col { side: 0, i } = args[0] else { return .None }
+            let all: Vec<i64> = []
+            for v in args[1..args.len()] { if !fixed(v) || !t.equal_to(i, v, most, mut all) { return .None } }
+            .Some(move all)
+        }
+        _ => .None,
+    }
+}
+
+/// Adds the rows whose column equals `e`. False means it could not tell, or there were too many.
+fn Table.equal_to(t: Table, col: u64, e: Expr, most: u64, mut all: Vec<i64>) -> bool {
+    let none: Vec<Value> = []
+    let got: Option<Value> = try eval(e, Env { l: none, r: none, g: none })
+    let .Some(v) = move got else { return false }
+    if v is .Null { return true }
+    if t.pk is .Some(k) && k == col {
+        let .Int(id) = v else { return false }
+        all.push(id)
+        return all.len() <= most
+    }
+    if (v is .Text(_)) != (t.cols[col].ty == .Text) { return false }
+    for ix in t.indexes {
+        if ix.col == col && ix.built {
+            let got: Option<()> = try ix.collect(.Included(IndexKey { v: v.clone(), id: std.i64.MIN }), .Included(IndexKey { v: v.clone(), id: std.i64.MAX }), most, mut all)
+            return got.is_some()
+        }
+    }
+    false
+}
+
+/// Adds the rows between two index keys, giving up past `most`.
+fn Index.collect(ix: Index, move lo: std.Bound<IndexKey>, move hi: std.Bound<IndexKey>, most: u64, mut all: Vec<i64>) fails { Stop } {
+    ix.keys.for_each_range(lo, hi) { k =>
+        if all.len() >= most { fail Stop {} }
+        all.push(k.id)
+    }
+}
+
+struct Edge { v: Value, open: bool }
+
+/// The rows an index range can match, as in `a > 5 AND a <= 9`, unless there are more than `most`.
+fn Table.span(t: Table, f: Expr, most: u64) -> Option<Vec<i64>> {
+    for ix in t.indexes {
+        if !ix.built { continue }
+        let lo: Option<Edge> = .None
+        let hi: Option<Edge> = .None
+        if !t.edges(ix.col, f, mut lo, mut hi) || (lo.is_none() && hi.is_none()) { continue }
+        // NULL sorts first and is never in a range. In an open edge the row key is what steps over the equal values.
+        let from: std.Bound<IndexKey> = if lo is .Some(x) { .Included(IndexKey { v: x.v.clone(), id: if x.open { std.i64.MAX } else { std.i64.MIN } }) }
+            else { .Included(IndexKey { v: .Null, id: std.i64.MAX }) }
+        let to: std.Bound<IndexKey> = if hi is .Some(x) { .Included(IndexKey { v: x.v.clone(), id: if x.open { std.i64.MIN } else { std.i64.MAX } }) }
+            else { .Unbounded }
+        if lo is .Some(x) && hi is .Some(y) && order(x.v, y.v) is .Greater { return .Some([]) }
+        let all: Vec<i64> = []
+        let got: Option<()> = try ix.collect(move from, move to, most, mut all)
+        if got.is_some() { return .Some(move all) }
+    }
+    .None
+}
+
+/// Narrows the edges by every AND-ed comparison of `col`. False means one could not be used.
+fn Table.edges(t: Table, col: u64, e: Expr, mut lo: Option<Edge>, mut hi: Option<Edge>) -> bool {
+    let .Bin { op, a, b } = e else { return true }
+    if op == .And { return t.edges(col, a, mut lo, mut hi) && t.edges(col, b, mut lo, mut hi) }
+    if !(op == .Lt || op == .Le || op == .Gt || op == .Ge) { return true }
+    let turned = b is .Col { side: 0, i } && i == col && fixed(a)
+    if !turned && !(a is .Col { side: 0, i } && i == col && fixed(b)) { return true }
+    let none: Vec<Value> = []
+    let got: Option<Value> = try eval(if turned { a } else { b }, Env { l: none, r: none, g: none })
+    let .Some(v) = move got else { return false }
+    if v is .Null || (v is .Text(_)) != (t.cols[col].ty == .Text) { return false }
+    let open = op == .Lt || op == .Gt
+    if (op == .Gt || op == .Ge) != turned {
+        let c = if lo is .Some(x) { order(v, x.v) } else { Ordering.Greater }
+        if c is .Greater || (c is .Equal && open) { lo = .Some(Edge { v: move v, open }) }
+    } else {
+        let c = if hi is .Some(x) { order(v, x.v) } else { Ordering.Less }
+        if c is .Less || (c is .Equal && open) { hi = .Some(Edge { v: move v, open }) }
+    }
+    true
+}
+
+/// Whether the condition ties this side to a few rows by key or index.
+fn Table.pinned(t: Table, side: u64, e: Expr) -> bool {
+    let col: Option<u64> = .None
+    match e {
+        .Bin { op, a, b } => {
+            if op == .And { return t.pinned(side, a) || t.pinned(side, b) }
+            if op != .Eq { return false }
+            if a is .Col { side: s, i } && s == side && fixed(b) { col = .Some(i) }
+            else if b is .Col { side: s, i } && s == side && fixed(a) { col = .Some(i) }
+        }
+        .Call { f, args } => {
+            if (f == .In || f == .Among) && args[0] is .Col { side: s, i } && s == side { col = .Some(i) }
+            for v in args[1..args.len()] { if !fixed(v) { return false } }
+        }
+        _ => {}
+    }
+    let .Some(c) = col else { return false }
+    if t.pk is .Some(k) && k == c { return true }
+    for ix in t.indexes { if ix.col == c { return true } }
+    false
+}
+
+/// The other side of the comparison must be known before this table is read.
+fn usable(e: Expr, side: u64) -> bool { !reads(e, 1) && !(side == 0 && reads(e, 0)) }
+
+fn narrow_by(mut acc: Access, t: Table, col: u64, op: Op, move v: Value) {
+    if v is .Null { acc.empty = true; return }
+    if t.pk is .Some(k) && k == col {
+        if v is .Int(x) {
+            acc.keyed = true
+            if op == .Lt && x == std.i64.MIN || op == .Gt && x == std.i64.MAX { acc.empty = true; return }
+            if op == .Eq || op == .Ge { acc.lo = std.num.max(acc.lo, x) }
+            if op == .Eq || op == .Le { acc.hi = std.num.min(acc.hi, x) }
+            if op == .Gt { acc.lo = std.num.max(acc.lo, x + 1) }
+            if op == .Lt { acc.hi = std.num.min(acc.hi, x - 1) }
+        }
+        return
+    }
+    // A type mismatch falls through to the full scan, which reports it.
+    if op != .Eq || (v is .Text(_)) != (t.cols[col].ty == .Text) { return }
+    for i in 0..t.indexes.len() {
+        if t.indexes[i].col == col && t.indexes[i].built {
+            acc.index = .Some(i)
+            acc.plain = .None
+            acc.v = move v
+            return
+        }
+    }
+    if acc.index.is_none() { acc.plain = .Some(col); acc.v = move v }
+}
+
+fn Table.each<E>(t: Table, acc: Access, f: (i64, Vec<Value>) -> () fails E) fails E {
+    if acc.empty || acc.lo > acc.hi { return }
+    if acc.keyed {
+        if acc.lo == acc.hi {
+            let r = t.rows.get_view(acc.lo)
+            if r is .Some(row) { f(acc.lo, row)? }
+            return
+        }
+        t.rows.for_each_range(.Included(acc.lo), .Included(acc.hi)) { id, row => f(id, row)? }
+        return
+    }
+    if acc.index is .Some(i) {
+        t.each_equal<E>(t.indexes[i].keys, acc.v, f)?
+        return
+    }
+    if acc.ids is .Some(ids) {
+        for id in ids {
+            let r = t.rows.get_view(id)
+            if r is .Some(row) { f(id, row)? }
+        }
+        return
+    }
+    t.rows.for_each { id, row => f(id, row)? }
+}
+
+/// Every row from the highest key down, within the key range. The tree only walks upwards, so this reads
+/// ever larger blocks of keys, each from its far end.
+fn Table.each_back<E>(t: Table, acc: Access, f: (i64, Vec<Value>) -> () fails E) fails E {
+    let last: Option<(i64, Vec<Value>)> = t.rows.last_key_value_cloned()
+    let .Some(kv) = last else { return }
+    let hi = std.num.min(acc.hi, kv.0)
+    let width: u64 = 64
+    while hi >= acc.lo {
+        let end = hi.wrapping_sub(acc.lo).to_u64() < width
+        let lo = if end { acc.lo } else { hi - (width - 1).to_i64() }
+        let ids: Vec<i64> = []
+        t.rows.for_each_range(.Included(lo), .Included(hi)) { id, _row => ids.push(id) }
+        for i in 0..ids.len() {
+            let id = ids[ids.len() - 1 - i]
+            let r = t.rows.get_view(id)
+            if r is .Some(row) { f(id, row)? }
+        }
+        if end { return }
+        hi = lo - 1
+        if width < 1_152_921_504_606_846_976 { width = width * 4 }
+    }
+}
+
+fn Table.each_way<E>(t: Table, back: bool, acc: Access, f: (i64, Vec<Value>) -> () fails E) fails E {
+    if back { t.each_back<E>(acc, f)? } else { t.each<E>(acc, f)? }
+}
+
+fn Table.each_equal<E>(t: Table, keys: std.BTreeSet<IndexKey>, v: Value, f: (i64, Vec<Value>) -> () fails E) fails E {
+    let lo = IndexKey { v: v.clone(), id: std.i64.MIN }
+    let hi = IndexKey { v: v.clone(), id: std.i64.MAX }
+    keys.for_each_range(.Included(lo), .Included(hi)) { k =>
+        let r = t.rows.get_view(k.id)
+        if r is .Some(row) { f(k.id, row)? }
+    }
+}
+
+// ---------- SELECT ----------
+
+struct Total { count: i64 = 0, int: i64 = 0, real: f64 = 0.0, is_real: bool = false, best: Value = .Null, seen: Map<Vec<u8>, bool> = Map.new() }
+
+/// Whether a DISTINCT aggregate meets this value for the first time.
+fn Total.is_new(mut t: Total, v: Value) -> bool {
+    let key = std.bytes.Bytes.new()
+    put_key(mut key, v)
+    first_time(mut t.seen, key.view_of())
+}
+
+/// Equal values get equal bytes, so 1.0 goes in as 1, and -0.0 as 0.
+fn put_key(mut out: std.bytes.Bytes, v: Value) {
+    if v is .Real(x) && x > -9.0e15 && x < 9.0e15 && x == x.trunc() { put_value(mut out, .Int(x.to_i64())) } else { put_value(mut out, v) }
+}
+
+fn first_time(mut m: Map<Vec<u8>, bool>, key: [u8]) -> bool {
+    if m.index_of_slice_opt(key).is_some() { return false }
+    m.insert(key.to_vec(), true)
+    true
+}
+
+fn Total.add(mut t: Total, f: AggFn, distinct: bool, v: Value) fails { SqlError } {
+    if v is .Null { return }
+    if distinct && !t.is_new(v) { return }
+    t.count += 1
+    match f {
+        .Count => {}
+        .Sum | .Avg => match v {
+            .Int(x) => {
+                if t.is_real || f == .Avg { t.real += x.to_f64(); t.is_real = true }
+                else {
+                    let s: Option<i64> = try std.i64.checked_add(t.int, x)
+                    let .Some(n) = s else { fail err("integer overflow") }
+                    t.int = n
+                }
+            }
+            .Real(x) => {
+                if !t.is_real { t.real = t.int.to_f64(); t.is_real = true }
+                t.real += x
+            }
+            _ => fail err("SUM and AVG need numbers"),
+        }
+        .Min => if t.best is .Null || order(v, t.best) is .Less { t.best = v.clone() },
+        .Max => if t.best is .Null || order(v, t.best) is .Greater { t.best = v.clone() },
+    }
+}
+
+fn Total.result(t: Total, f: AggFn) -> Value {
+    match f {
+        .Count => .Int(t.count),
+        .Min | .Max => t.best.clone(),
+        .Sum => if t.count == 0 { .Null } else if t.is_real { .Real(t.real) } else { .Int(t.int) },
+        .Avg => if t.count == 0 { .Null } else { .Real(t.real / t.count.to_f64()) },
+    }
+}
+
+struct Group { l: Vec<Value>, r: Vec<Value>, totals: Vec<Total> }
+
+/// Printed rows wait here, with their sort keys, until all are known.
+struct Sorter { rows: Vec<Sorted> = [], text: std.bytes.Bytes = std.bytes.Bytes.new() }
+struct Sorted { keys: Vec<Value>, from: u64, to: u64 }
+
+/// `raw` rows are for another query to read, not for printing.
+struct Output { items: Vec<Expr>, raw: bool = false, order: Vec<OrderBy>, limit: Option<i64>, sent: i64 = 0, sorter: Sorter = Sorter {},
+    /// With a LIMIT: the last row that could still make it, as of the latest trim.
+    worst: Option<Vec<Value>> = .None
+    /// OFFSET: rows still to leave out.
+    skip: i64 = 0
+    distinct: bool = false
+    /// The rows DISTINCT has met.
+    seen: Map<Vec<u8>, bool> = Map.new() }
+
+/// Whether DISTINCT meets this row for the first time.
+fn Output.is_new(mut o: Output, env: Env) -> bool fails { SqlError } {
+    let key = std.bytes.Bytes.new()
+    for e in o.items { let v = eval(e, env)?; put_key(mut key, v) }
+    first_time(mut o.seen, key.view_of())
+}
+
+/// Whether LIMIT is met, so that reading can stop.
+fn Output.full(o: Output) -> bool { if o.limit is .Some(k) { o.order.is_empty() && o.sent >= k } else { false } }
+
+/// Rows kept beyond LIMIT, at least, before trimming.
+const SPARE: u64 = 1000
+
+fn Output.row(mut o: Output, env: Env, mut out: std.bytes.Bytes) fails { SqlError } {
+    if o.order.is_empty() {
+        if o.full() { return }
+        if o.distinct && !o.is_new(env)? { return }
+        if o.skip > 0 { o.skip -= 1; return }
+        print_row(o.items, env, o.raw, mut out)?
+        o.sent += 1
+        return
+    }
+    if o.worst is .Some(w) && !o.beats(env, w)? { return }
+    if o.distinct && !o.is_new(env)? { return }
+    let keys: Vec<Value> = Vec.with_capacity(o.order.len())
+    for k in o.order { keys.push(eval(k.e, env)?) }
+    let from = o.sorter.text.len()
+    print_row(o.items, env, o.raw, mut o.sorter.text)?
+    o.sorter.rows.push(Sorted { keys, from, to: o.sorter.text.len() })
+    if o.limit is .Some(k) && k > 0 { o.trim(k.to_u64() + o.skip.to_u64()) }
+}
+
+/// Drops rows that LIMIT cannot reach. The room grows with the limit, so each row is sorted only a few times.
+fn Output.trim(mut o: Output, k: u64) {
+    let n = o.sorter.rows.len()
+    if n < SPARE || n - SPARE < k || n / 2 < k { return }
+    o.sort()
+    o.sorter.rows.truncate(k)
+    o.worst = .Some(o.sorter.rows[k - 1].keys.clone())
+}
+
+/// Whether this row sorts before `w`. On a tie the earlier row stays.
+fn Output.beats(o: Output, env: Env, w: Vec<Value>) -> bool fails { SqlError } {
+    for i in 0..w.len() {
+        let p = peek(o.order[i].e, env)
+        let c = if p is .Some(v) { order(v, w[i]) } else { order(eval(o.order[i].e, env)?, w[i]) }
+        if !(c is .Equal) { return (c is .Less) != o.order[i].desc }
+    }
+    false
+}
+
+fn print_row(items: Vec<Expr>, env: Env, raw: bool, mut out: std.bytes.Bytes) fails { SqlError } {
+    if raw {
+        for e in items { let v = eval(e, env)?; put_value(mut out, v) }
+        return
+    }
+    out.push_byte('=')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte('\t') }
+        let p = peek(items[i], env)
+        if p is .Some(v) { print_value(mut out, v) } else { let v = eval(items[i], env)?; print_value(mut out, v) }
+    }
+    out.push_byte('\n')
+}
+
+fn Output.sort(mut o: Output) {
+    let desc: Vec<bool> = o.order.map { k => k.desc }
+    o.sorter.rows.sort_by { (a: Sorted, b: Sorted) -> Ordering =>
+        for i in 0..desc.len() {
+            let c = order(a.keys[i], b.keys[i])
+            if !(c is .Equal) { return if desc[i] { flip(c) } else { c } }
+        }
+        a.from.cmp(b.from)
+    }
+}
+
+fn Output.finish(mut o: Output, mut out: std.bytes.Bytes) {
+    if o.order.is_empty() { return }
+    o.sort()
+    let n = o.sorter.rows.len()
+    if o.limit is .Some(k) { n = std.num.min(n, k.to_u64() + o.skip.to_u64()) }
+    for i in o.skip.to_u64()..n {
+        let s = o.sorter.rows[i]
+        out.push_bytes(o.sorter.text.view_range(s.from, s.to))
+    }
+}
+
+/// Full reads of a join's right table before it is worth building a lookup for it.
+const SCANS: u64 = 16
+
+/// The item AS gave this name to.
+fn Select.named(s: Select, name: str) -> Option<u64> {
+    for i in 0..s.names.len() { if !s.names[i].is_empty() && same(s.names[i], name) { return .Some(i) } }
+    .None
+}
+
+fn Db.has_col(db: Db, sc: Scope, name: str) -> bool {
+    for t in sc.tables { for c in db.tables[t].cols { if same(c.name, name) { return true } } }
+    false
+}
+
+/// Puts the item in place of the name AS gave it, except where a column has that name too.
+fn Select.spelled_out(s: Select, db: Db, sc: Scope, move e: Expr) -> Expr {
+    match move e {
+        .Name { table, name } => {
+            if table.is_empty() && !db.has_col(sc, name) && s.named(name) is .Some(k) { return s.items[k].clone() }
+            .Name { table, name }
+        }
+        .Not(x) => .Not(s.spelled_out(db, sc, move x)),
+        .Neg(x) => .Neg(s.spelled_out(db, sc, move x)),
+        .IsNull { e: x, negated } => .IsNull { e: s.spelled_out(db, sc, move x), negated },
+        .Bin { op, a, b } => .Bin { op, a: s.spelled_out(db, sc, move a), b: s.spelled_out(db, sc, move b) },
+        .Call { f, args } => {
+            let all: Vec<Expr> = []
+            for v in move args { all.push(s.spelled_out(db, sc, move v)) }
+            .Call { f, args: all }
+        }
+        other => move other,
+    }
+}
+
+fn flip_all(move from: Vec<Expr>) -> Vec<Expr> {
+    let all: Vec<Expr> = []
+    for e in move from { all.push(flipped(move e)) }
+    all
+}
+
+/// Answers COUNT(*) and the lowest or highest key without reading the table. False means it cannot.
+fn Table.known(t: Table, aggs: Vec<Aggregate>, mut totals: Vec<Total>) -> bool {
+    for a in aggs {
+        let key = a.arg is .Col { side: 0, i } && t.pk is .Some(k) && k == i
+        let all = a.f == .Count && !a.distinct && (a.arg is .Lit(.Int(_)) || key)
+        if !all && !(key && (a.f == .Min || a.f == .Max)) { return false }
+    }
+    for i in 0..aggs.len() {
+        if aggs[i].f == .Count { totals[i].count = t.rows.len().to_i64(); continue }
+        let end: Option<(i64, Vec<Value>)> = if aggs[i].f == .Min { t.rows.first_key_value_cloned() } else { t.rows.last_key_value_cloned() }
+        if end is .Some(kv) { totals[i].count = 1; totals[i].best = .Int(kv.0) }
+    }
+    true
+}
+
+fn Db.find(db: Db, s: From) -> u64 fails { SqlError } { if s.sub is .Some(k) { db.base + k } else { db.table(s.table)? } }
+
+/// Prints the rows, or with `raw` packs them for `Db.shelve`, and returns the column names.
+fn Db.select(mut db: Db, move s: Select, raw: bool, mut out: std.bytes.Bytes) -> Vec<str> fails { SqlError } {
+    let left = db.find(s.from)?
+    let sc = Scope { tables: [left], names: [s.from.name.clone()], aggs: [], grouped: false }
+    let joined = !s.joins.is_empty()
+    let ons: Vec<Expr> = []
+    for j in s.joins {
+        sc.tables.push(db.find(j.with)?)
+        sc.names.push(j.with.name.clone())
+        ons.push(bind(db, mut sc, j.on.clone())?)
+    }
+    let stars = s.items.is_empty() && (raw || s.windows)
+    for e in s.items { if e is .Name { name, .. } && name == "*" { stars = true } }
+    if stars { db.spread(mut s, sc)? }
+    let windows = false
+    if s.windows {
+        for e in s.items { if has(e, true) { windows = true } }
+        for k in s.order { if has(k.e, true) { windows = true } }
+    }
+    // Only another query needs the names.
+    let titles: Vec<str> = if raw || windows { db.titles(s, sc) } else { [] }
+    if windows { db.windowed(move s, mut sc, titles, raw, mut out)?; return titles }
+    let filter: Option<Expr> = .None
+    if s.filter is .Some(f) { filter = .Some(bind(db, mut sc, f.clone())?) }
+    let group: Vec<Expr> = []
+    for g in s.group {
+        let e = s.spelled_out(db, sc, g.clone())
+        if has_agg(e) { fail err("GROUP BY cannot use an aggregate") }
+        group.push(bind(db, mut sc, move e)?)
+    }
+
+    let grouped = !group.is_empty() || s.having.is_some()
+    for e in s.items { if has_agg(e) { grouped = true } }
+    for k in s.order { if has_agg(k.e) { grouped = true } }
+    sc.grouped = grouped
+    let items: Vec<Expr> = []
+    for e in s.items { items.push(bind(db, mut sc, e.clone())?) }
+    if s.items.is_empty() {
+        for side in 0..sc.tables.len() {
+            for i in 0..db.tables[sc.tables[side]].cols.len() { items.push(.Col { side, i }) }
+        }
+    }
+    let order_by: Vec<OrderBy> = []
+    for k in s.order {
+        let e = s.spelled_out(db, sc, k.e.clone())
+        // On its own in ORDER BY, a name AS gave wins over a column.
+        if k.e is .Name { table, name } && table.is_empty() && s.named(name) is .Some(n) { e = s.items[n].clone() }
+        if k.e is .Lit(v) {
+            let .Int(n) = v else { fail err("ORDER BY needs a column, an expression or a column's position") }
+            if n < 1 || n.to_u64() > items.len() { fail err("ORDER BY $n is not one of the ${items.len()} columns") }
+            order_by.push(OrderBy { e: items[n.to_u64() - 1].clone(), desc: k.desc })
+            continue
+        }
+        order_by.push(OrderBy { e: bind(db, mut sc, move e)?, desc: k.desc })
+    }
+    let having: Option<Expr> = .None
+    if s.having is .Some(h) {
+        having = .Some(bind(db, mut sc, s.spelled_out(db, sc, h.clone()))?)
+        if having is .Some(b) { check_grouped(b, group)? }
+    }
+    if s.distinct {
+        for k in order_by {
+            let shown = false
+            for e in items { if alike(e, k.e) { shown = true } }
+            if !shown { fail err("with DISTINCT, ORDER BY can only use what is selected") }
+        }
+    }
+    if grouped {
+        for e in items { check_grouped(e, group)? }
+        for k in order_by { check_grouped(k.e, group)? }
+    }
+
+    // Start from the table the condition ties to a few rows, and look up the other.
+    // shortcut: only for a single inner join, reorder longer ones too if they prove slow
+    if s.joins.len() == 1 && !s.joins[0].outer && filter is .Some(f) && db.tables[sc.tables[1]].pinned(1, f) && !db.tables[left].pinned(0, f) {
+        sc.tables = [sc.tables[1], left]
+        left = sc.tables[0]
+        filter = .Some(flipped(f.clone()))
+        ons = flip_all(move ons)
+        group = flip_all(move group)
+        items = flip_all(move items)
+        for k in mut order_by { k.e = flipped(k.e.clone()) }
+        for a in mut sc.aggs { a.arg = flipped(a.arg.clone()) }
+        if having is .Some(h) { having = .Some(flipped(h.clone())) }
+    }
+    // Each part of the condition is checked as soon as the tables it reads have joined. A part that could fail
+    // waits until the end, so it never fails on a row that the joins or the other parts leave out.
+    let steps: Vec<Step> = []
+    let widths: Vec<u64> = sc.tables.map { t => db.tables[t].cols.len() }
+    let parts: Vec<Expr> = []
+    if !joined {
+        steps.push(Step { table: left, on: move filter, after: .None, outer: false, nulls: [] })
+    } else if move filter is .Some(f) { split(move f, mut parts) }
+    for k in steps.len()..sc.tables.len() {
+        let here: Option<Expr> = .None
+        for e in parts { if (if kind(db, sc, e).is_some() { newest(e) } else { sc.tables.len() - 1 }) == k { here = both(move here, placed(e.clone(), widths, k)) } }
+        let on: Option<Expr> = if k > 0 { .Some(placed(ons[k - 1].clone(), widths, k)) } else { .None }
+        let outer = k > 0 && s.joins[k - 1].outer
+        if k == 0 { on = move here; here = .None }
+        if k > 0 && on is .Some(c) { db.tables[sc.tables[k]].build_for(1, c, true) }
+        let nulls: Vec<Value> = []
+        if outer { for _i in 0..widths[k] { nulls.push(.Null) } }
+        steps.push(Step { table: sc.tables[k], on: move on, after: move here, outer, nulls })
+    }
+    let first = db.tables[left].reach(steps[0].on)?
+    // Rows arrive in key order, so sorting by the key is already done, or takes only reading backwards.
+    let back = false
+    if !grouped && !order_by.is_empty() && (!joined || order_by.len() == 1) && order_by[0].e is .Col { side: 0, i } && db.tables[left].pk is .Some(k) && k == i {
+        back = order_by[0].desc && s.limit.is_some() && first.index.is_none() && first.ids.is_none()
+        if back || !order_by[0].desc { order_by = [] }
+    }
+    if joined {
+        let last = steps.len() - 1
+        items = place_all(move items, widths, last)
+        group = place_all(move group, widths, last)
+        for k in mut order_by { k.e = placed(k.e.clone(), widths, last) }
+        for a in mut sc.aggs { a.arg = placed(a.arg.clone(), widths, last) }
+        if having is .Some(h) { having = .Some(placed(h.clone(), widths, last)) }
+    }
+    let o = Output { items, raw, order: order_by, limit: s.limit, skip: s.offset, distinct: s.distinct }
+    let q = Query { grouped, group, aggs: move sc.aggs, o }
+    let none: Vec<Value> = []
+    let whole = grouped && q.group.is_empty()
+    if whole {
+        q.groups.push(Group { l: [], r: [], totals: fresh(q.aggs.len()) })
+    }
+    let done = whole && !joined && steps[0].on.is_none() && db.tables[left].known(q.aggs, mut q.groups[0].totals)
+    if !done {
+        let seeks: Vec<Seek> = []
+        for _s in steps { seeks.push(Seek {}) }
+        // An error with no message stops the reading once LIMIT is met.
+        try {
+            db.tables[left].each_way<SqlError>(back, first) { _id, l =>
+                if q.o.full() { fail err("") }
+                let env = Env { l, r: none, g: none }
+                if passes(steps[0].on, env)? {
+                    if joined { db.join(steps, mut seeks, 1, l, mut q, mut out)? } else { q.take(env, mut out)? }
+                }
+            }?
+        } catch { SqlError { msg } => if !msg.is_empty() { fail err(msg) } }
+    }
+    for g in q.groups {
+        let done: Vec<Value> = Vec.with_capacity(q.aggs.len())
+        for i in 0..q.aggs.len() { done.push(g.totals[i].result(q.aggs[i].f)) }
+        let env = Env { l: g.l, r: g.r, g: done }
+        if passes(having, env)? { q.o.row(env, mut out)? }
+    }
+    q.o.finish(mut out)
+    titles
+}
+
+/// Puts the columns in place of each `*`.
+fn Db.spread(db: Db, mut s: Select, sc: Scope) fails { SqlError } {
+    let items: Vec<Expr> = []
+    let names: Vec<str> = []
+    if s.items.is_empty() { s.items = [.Name { table: "", name: "*" }]; s.names = [""] }
+    for n in 0..s.items.len() {
+        if s.items[n] is .Name { table, name } && name == "*" {
+            let before = items.len()
+            for side in 0..sc.tables.len() {
+                if !table.is_empty() && !same(sc.names[side], table) { continue }
+                let t = db.tables[sc.tables[side]]
+                for i in 0..t.cols.len() { items.push(.Col { side, i }); names.push("") }
+            }
+            if items.len() == before { fail err("no such table: $table") }
+            continue
+        }
+        items.push(s.items[n].clone())
+        names.push(s.names[n].clone())
+    }
+    s.items = items
+    s.names = names
+}
+
+/// What a query that reads this one calls each column. Without AS, only a plain column has a name.
+fn Db.titles(db: Db, s: Select, sc: Scope) -> Vec<str> {
+    let titles: Vec<str> = []
+    for n in 0..s.items.len() {
+        titles.push(if !s.names[n].is_empty() { s.names[n].clone() } else if s.items[n] is .Name { name, .. } { name.clone() }
+            else if s.items[n] is .Col { side, i } { db.tables[sc.tables[side]].cols[i].name.clone() } else { "" })
+    }
+    titles
+}
+
+// ---------- subqueries and window functions ----------
+
+/// Runs a statement's subqueries, each into a table of its own after the real ones.
+fn Db.fill(mut db: Db, move subs: Vec<Sub>) fails { SqlError } {
+    for s in move subs {
+        let Sub { q, names } = move s
+        let t = match move q {
+            .One(one) => {
+                let raw = std.bytes.Bytes.new()
+                let titles = db.select(move one, true, mut raw)?
+                let rows = unpacked(raw.view_of(), titles.len())?
+                shelf(move titles, move rows)
+            }
+            .Merge { parts, ops } => db.merged(parts, ops)?,
+        }
+        if !names.is_empty() {
+            if names.len() != t.cols.len() { fail err("WITH names ${names.len()} columns, but the query has ${t.cols.len()}") }
+            for i in 0..names.len() { t.cols[i].name = names[i].clone() }
+        }
+        db.tables.push(move t)
+    }
+}
+
+/// The rows that a raw SELECT wrote.
+fn unpacked(raw: [u8], width: u64) -> Vec<Vec<Value>> fails { SqlError } {
+    let d = Decoder { r: std.bytes.Reader.new(raw) }
+    let rows: Vec<Vec<Value>> = []
+    while !d.r.is_empty() {
+        let row: Vec<Value> = Vec.with_capacity(width)
+        for _i in 0..width { row.push(d.value() catch { Damaged { why } => fail err(why) }) }
+        rows.push(move row)
+    }
+    rows
+}
+
+/// A table of finished rows. Its columns take their types from what they hold.
+fn shelf(move names: Vec<str>, move rows: Vec<Vec<Value>>) -> Table {
+    let t = Table { name: "", cols: [], pk: .None, rows: std.BTreeMap.new(), indexes: [] }
+    for name in move names {
+        let i = t.cols.len()
+        let text = false
+        let real = false
+        let whole = false
+        for r in rows { match r[i] { .Text(_) => text = true, .Real(_) => real = true, .Int(_) => whole = true, .Null => {} } }
+        t.cols.push(ColDef { name: move name, ty: if text { .Text } else if real { .Real } else { .Integer }, mixed: text && (real || whole) })
+    }
+    let id: i64 = 0
+    for r in move rows { t.rows.insert(id, move r); id += 1 }
+    t
+}
+
+fn row_key(r: Vec<Value>) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    for v in r { put_key(mut key, v) }
+    key.view_of().to_vec()
+}
+
+/// UNION, UNION ALL, EXCEPT and INTERSECT, from left to right.
+fn Db.merged(mut db: Db, parts: Vec<u64>, ops: Vec<SetOp>) -> Table fails { SqlError } {
+    let names: Vec<str> = db.tables[db.base + parts[0]].cols.map { c => c.name.clone() }
+    let all: Vec<Vec<Value>> = []
+    for n in 0..parts.len() {
+        let at = db.base + parts[n]
+        if db.tables[at].cols.len() != names.len() { fail err("both sides of a UNION need the same number of columns") }
+        let more: Vec<Vec<Value>> = []
+        while true {
+            let next = db.tables[at].rows.pop_first()
+            let .Some(kv) = move next else { break }
+            let (_id, row) = move kv
+            more.push(move row)
+        }
+        if n == 0 { all = move more; continue }
+        let op = ops[n - 1]
+        if op == .All || op == .Union {
+            for r in move more { all.push(move r) }
+            // One pass at the end of a run of UNIONs drops the repeats of them all.
+            if op == .All || n < ops.len() && ops[n] == .Union { continue }
+            more = []
+        }
+        let other: Map<Vec<u8>, bool> = Map.new()
+        for r in more { let key = row_key(r); let _ = first_time(mut other, key) }
+        let seen: Map<Vec<u8>, bool> = Map.new()
+        let kept: Vec<Vec<Value>> = []
+        for r in move all {
+            let key = row_key(r)
+            if op != .Union && other.index_of_slice_opt(key).is_some() == (op == .Except) { continue }
+            if first_time(mut seen, key) { kept.push(move r) }
+        }
+        all = move kept
+    }
+    shelf(move names, move all)
+}
+
+/// A window function whose parts are columns of the rows it runs over.
+struct Frame { f: Win, args: Vec<u64>, by: Vec<u64>, order: Vec<(u64, bool)> }
+
+/// Which of the columns `base` holds this, adding it if need be.
+fn spot(move e: Expr, mut base: Vec<Expr>) -> u64 {
+    for i in 0..base.len() { if alike(base[i], e) { return i } }
+    base.push(move e)
+    base.len() - 1
+}
+
+/// Puts bound columns in place of names, everywhere in an expression.
+fn resolved(db: Db, mut sc: Scope, move e: Expr) -> Expr fails { SqlError } {
+    match move e {
+        .Name { table, name } => bind(db, mut sc, .Name { table, name })?,
+        .Not(x) => .Not(resolved(db, mut sc, move x)?),
+        .Neg(x) => .Neg(resolved(db, mut sc, move x)?),
+        .IsNull { e: x, negated } => .IsNull { e: resolved(db, mut sc, move x)?, negated },
+        .Bin { op, a, b } => {
+            let l = resolved(db, mut sc, move a)?
+            let r = resolved(db, mut sc, move b)?
+            .Bin { op, a: move l, b: move r }
+        }
+        .Call { f, args } => .Call { f, args: resolve_all(db, mut sc, move args)? },
+        .Agg { f, arg, distinct } => .Agg { f, arg: resolved(db, mut sc, move arg)?, distinct },
+        .Window(w) => {
+            let order: Vec<OrderBy> = []
+            for k in w[0].order { order.push(OrderBy { e: resolved(db, mut sc, k.e.clone())?, desc: k.desc }) }
+            .Window([Over { f: w[0].f.clone(), args: resolve_all(db, mut sc, w[0].args.clone())?, by: resolve_all(db, mut sc, w[0].by.clone())?, order }])
+        }
+        other => move other,
+    }
+}
+
+fn resolve_all(db: Db, mut sc: Scope, move from: Vec<Expr>) -> Vec<Expr> fails { SqlError } {
+    let all: Vec<Expr> = []
+    for e in move from { all.push(resolved(db, mut sc, move e)?) }
+    all
+}
+
+/// Moves the columns, aggregates and grouped expressions out into `base`, and the window functions into `frames`.
+/// What is left reads the first as side 0 and the second as side 1. It is worked out last, so that a CASE can
+/// still guard its branches.
+fn lifted(move e: Expr, group: Vec<Expr>, mut base: Vec<Expr>, mut frames: Vec<Frame>) -> Expr fails { SqlError } {
+    let whole = e is .Col { .. } || e is .Agg { .. }
+    for g in group { if alike(g, e) { whole = true } }
+    if whole { return .Col { side: 0, i: spot(move e, mut base) } }
+    match move e {
+        .Window(all) => {
+            let Over { f, args, by, order } = all[0].clone()
+            let w = Frame { f, args: [], by: [], order: [] }
+            for v in args { if has(v, true) { fail err("a window function cannot contain another") } }
+            for v in by { if has(v, true) { fail err("a window function cannot contain another") } }
+            for k in order { if has(k.e, true) { fail err("a window function cannot contain another") } }
+            for v in move args { w.args.push(spot(move v, mut base)) }
+            for v in move by { w.by.push(spot(move v, mut base)) }
+            for k in move order { w.order.push((spot(k.e.clone(), mut base), k.desc)) }
+            for i in 0..frames.len() {
+                let o = frames[i]
+                if o.f == w.f && o.args == w.args && o.by == w.by && o.order == w.order { return .Col { side: 1, i } }
+            }
+            frames.push(move w)
+            .Col { side: 1, i: frames.len() - 1 }
+        }
+        .Not(x) => .Not(lifted(move x, group, mut base, mut frames)?),
+        .Neg(x) => .Neg(lifted(move x, group, mut base, mut frames)?),
+        .IsNull { e: x, negated } => .IsNull { e: lifted(move x, group, mut base, mut frames)?, negated },
+        .Bin { op, a, b } => {
+            let l = lifted(move a, group, mut base, mut frames)?
+            let r = lifted(move b, group, mut base, mut frames)?
+            .Bin { op, a: move l, b: move r }
+        }
+        .Call { f, args } => {
+            let all: Vec<Expr> = []
+            for v in move args { all.push(lifted(move v, group, mut base, mut frames)?) }
+            .Call { f, args: all }
+        }
+        other => move other,
+    }
+}
+
+/// A SELECT with window functions: first the rows they run over, then their values beside those rows, and then
+/// the rest of the SELECT over both.
+fn Db.windowed(mut db: Db, move s: Select, mut sc: Scope, titles: Vec<str>, raw: bool, mut out: std.bytes.Bytes) fails { SqlError } {
+    let base: Vec<Expr> = []
+    let frames: Vec<Frame> = []
+    let group: Vec<Expr> = []
+    for g in s.group { group.push(resolved(db, mut sc, s.spelled_out(db, sc, g.clone()))?) }
+    let items: Vec<Expr> = []
+    for e in s.items { items.push(lifted(resolved(db, mut sc, e.clone())?, group, mut base, mut frames)?) }
+    let order_by: Vec<OrderBy> = []
+    for k in s.order {
+        if k.e is .Name { table, name } && table.is_empty() && s.named(name) is .Some(n) {
+            order_by.push(OrderBy { e: .Lit(.Int(n.to_i64() + 1)), desc: k.desc })
+            continue
+        }
+        order_by.push(OrderBy { e: lifted(resolved(db, mut sc, s.spelled_out(db, sc, k.e.clone()))?, group, mut base, mut frames)?, desc: k.desc })
+    }
+    if base.is_empty() { base.push(.Lit(.Int(1))) }
+    let width = base.len()
+    let blank: Vec<str> = base.map { _e => "" }
+    let having: Option<Expr> = .None
+    if s.having is .Some(h) { having = .Some(s.spelled_out(db, sc, h.clone())) }
+    let first = Select { items: move base, names: blank.clone(), distinct: false, from: s.from.clone(), joins: s.joins.clone(), filter: s.filter.clone(),
+        group, having, order: [], limit: .None, offset: 0, windows: false }
+    let packed = std.bytes.Bytes.new()
+    let _ = db.select(move first, true, mut packed)?
+    let rows = unpacked(packed.view_of(), width)?
+    for w in frames {
+        let col = w.values(rows)?
+        let i: u64 = 0
+        for v in move col { rows[i].push(move v); i += 1 }
+        blank.push("")
+    }
+    db.tables.push(shelf(move blank, move rows))
+    // The window functions' values start after the columns they ran over.
+    items = place_all(move items, [width], 0)
+    for k in mut order_by { k.e = placed(k.e.clone(), [width], 0) }
+    let rest = Select { items, names: titles.clone(), distinct: s.distinct, from: From { table: "", name: "", sub: .Some(db.tables.len() - 1 - db.base) },
+        joins: [], filter: .None, group: [], having: .None, order: order_by, limit: s.limit, offset: s.offset, windows: false }
+    let _ = db.select(move rest, raw, mut out)?
+    // The next subquery takes this place.
+    db.tables.truncate(db.tables.len() - 1)
+}
+
+/// One value for each row, in the rows' own order.
+fn Frame.values(w: Frame, rows: Vec<Vec<Value>>) -> Vec<Value> fails { SqlError } {
+    let n = rows.len()
+    let ids: Vec<u64> = Vec.with_capacity(n)
+    let col: Vec<Value> = Vec.with_capacity(n)
+    for i in 0..n { ids.push(i); col.push(.Null) }
+    ids.sort_by { (a: u64, b: u64) -> Ordering =>
+        for i in w.by { let c = order(rows[a][i], rows[b][i]); if !(c is .Equal) { return c } }
+        for k in w.order { let c = order(rows[a][k.0], rows[b][k.0]); if !(c is .Equal) { return if k.1 { flip(c) } else { c } } }
+        a.cmp(b)
+    }
+    let from: u64 = 0
+    while from < n {
+        let end = from + 1
+        while end < n && w.level(rows[ids[from]], rows[ids[end]], false) { end += 1 }
+        let total = Total {}
+        let dense: i64 = 0
+        let p = from
+        while p < end {
+            // Rows that tie in the ORDER BY share a rank, and a running total counts them all at once.
+            let q = p + 1
+            while q < end && w.level(rows[ids[p]], rows[ids[q]], true) { q += 1 }
+            dense += 1
+            if w.f is .Agg(f) { for j in p..q { total.add(f, false, rows[ids[j]][w.args[0]])? } }
+            for j in p..q {
+                col[ids[j]] = match w.f {
+                    .RowNumber => .Int((j - from).to_i64() + 1),
+                    .Rank => .Int((p - from).to_i64() + 1),
+                    .DenseRank => .Int(dense),
+                    .Agg(f) => total.result(f),
+                    .Lag | .Lead => {
+                        let by: i64 = 1
+                        if w.args.len() > 1 {
+                            let .Int(k) = rows[ids[j]][w.args[1]] else { fail err("LAG and LEAD need a whole number of rows") }
+                            by = k
+                        }
+                        // Far enough to miss either way, and small enough to add.
+                        by = std.num.max(std.num.min(by, n.to_i64()), 0 - n.to_i64())
+                        let to = if w.f == .Lag { j.to_i64() - by } else { j.to_i64() + by }
+                        if to >= from.to_i64() && to < end.to_i64() { rows[ids[to.to_u64()]][w.args[0]].clone() }
+                        else if w.args.len() > 2 { rows[ids[j]][w.args[2]].clone() } else { .Null }
+                    }
+                }
+            }
+            p = q
+        }
+        from = end
+    }
+    col
+}
+
+/// Whether two rows are in the same partition, or level in the order.
+fn Frame.level(w: Frame, a: Vec<Value>, b: Vec<Value>, ordered: bool) -> bool {
+    if ordered { for k in w.order { if !(order(a[k.0], b[k.0]) is .Equal) { return false } } }
+    else { for i in w.by { if !(order(a[i], b[i]) is .Equal) { return false } } }
+    true
+}
+
+/// One table of a query, in the order they join. `on` picks its rows, and `after` is the part of WHERE that can
+/// be checked then. In a LEFT join that waits until missing rows have been filled with `nulls`.
+struct Step { table: u64, on: Option<Expr>, after: Option<Expr>, outer: bool, nulls: Vec<Value> }
+
+/// What a join has learnt about finding rows: after enough full reads it makes itself a lookup.
+struct Seek { scans: u64 = 0, col: Option<u64> = .None, keys: std.BTreeSet<IndexKey> = std.BTreeSet.new() }
+
+struct Query { grouped: bool, group: Vec<Expr>, aggs: Vec<Aggregate>, o: Output, groups: Vec<Group> = [],
+    slots: Map<Vec<u8>, u64> = Map.new(), key: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Takes a condition apart at its ANDs.
+fn split(move e: Expr, mut parts: Vec<Expr>) {
+    match move e {
+        .Bin { op, a, b } => if op == .And { split(move a, mut parts); split(move b, mut parts) } else { parts.push(.Bin { op, a, b }) },
+        other => parts.push(move other),
+    }
+}
+
+fn both(move a: Option<Expr>, move b: Expr) -> Option<Expr> {
+    if move a is .Some(x) { .Some(.Bin { op: .And, a: move x, b: move b }) } else { .Some(move b) }
+}
+
+/// Whether an expression is text (true) or a number, or .None if working it out could fail.
+fn kind(db: Db, sc: Scope, e: Expr) -> Option<bool> {
+    match e {
+        .Lit(v) => if v is .Null { .None } else { .Some(v is .Text(_)) },
+        .Col { side, i } => {
+            let c = db.tables[sc.tables[side]].cols[i]
+            if c.mixed { .None } else { .Some(c.ty == .Text) }
+        }
+        .Not(x) => if kind(db, sc, x) is .Some(t) && !t { .Some(false) } else { .None },
+        .IsNull { e: x, .. } => if kind(db, sc, x).is_some() { .Some(false) } else { .None },
+        .Bin { op, a, b } => {
+            let .Some(x) = kind(db, sc, a) else { return .None }
+            let .Some(y) = kind(db, sc, b) else { return .None }
+            let fine = if is_arith(op) { false } else if op == .And || op == .Or { !x && !y } else if op == .Like { x && y } else { x == y }
+            if fine { .Some(false) } else { .None }
+        }
+        .Call { f, args } => {
+            if f != .In && f != .Among { return .None }
+            let .Some(x) = kind(db, sc, args[0]) else { return .None }
+            for v in args { if !(kind(db, sc, v) is .Some(y) && y == x) { return .None } }
+            .Some(false)
+        }
+        _ => .None,
+    }
+}
+
+/// The last table to join of those the expression reads.
+fn newest(e: Expr) -> u64 {
+    match e {
+        .Col { side, .. } => side,
+        .Not(x) => newest(x),
+        .Neg(x) => newest(x),
+        .IsNull { e: x, .. } => newest(x),
+        .Bin { a, b, .. } => std.num.max(newest(a), newest(b)),
+        .Call { args, .. } => { let n: u64 = 0; for v in args { n = std.num.max(n, newest(v)) }; n }
+        _ => 0,
+    }
+}
+
+/// Points columns at where they are once table `k` joins: its own row on side 1, and all before it on side 0.
+fn placed(move e: Expr, widths: Vec<u64>, k: u64) -> Expr {
+    match move e {
+        .Col { side, i } => {
+            if k > 0 && side == k { return .Col { side: 1, i } }
+            for t in 0..side { i += widths[t] }
+            .Col { side: 0, i }
+        }
+        .Not(x) => .Not(placed(move x, widths, k)),
+        .Neg(x) => .Neg(placed(move x, widths, k)),
+        .IsNull { e: x, negated } => .IsNull { e: placed(move x, widths, k), negated },
+        .Bin { op, a, b } => .Bin { op, a: placed(move a, widths, k), b: placed(move b, widths, k) },
+        .Call { f, args } => .Call { f, args: place_all(move args, widths, k) },
+        other => move other,
+    }
+}
+
+fn place_all(move from: Vec<Expr>, widths: Vec<u64>, k: u64) -> Vec<Expr> {
+    let all: Vec<Expr> = []
+    for e in move from { all.push(placed(move e, widths, k)) }
+    all
+}
+
+/// Joins table `k` onto the row so far, and passes each match on.
+fn Db.join(db: Db, steps: Vec<Step>, mut seeks: Vec<Seek>, k: u64, l: Vec<Value>, mut q: Query, mut out: std.bytes.Bytes) fails { SqlError } {
+    let s = steps[k]
+    let t = db.tables[s.table]
+    let none: Vec<Value> = []
+    let acc = Access {}
+    if s.on is .Some(c) { narrow(mut acc, t, 1, c, Env { l, r: none, g: none })? }
+    let via = false
+    if acc.plain is .Some(c) && !acc.keyed && !acc.empty {
+        seeks[k].scans += 1
+        if seeks[k].scans > SCANS && seeks[k].col.is_none() { seeks[k].keys = t.keys_of(c); seeks[k].col = .Some(c) }
+        via = seeks[k].col is .Some(have) && have == c
+    }
+    let met = false
+    if via {
+        // Set aside while the later tables use `seeks`.
+        let keys: std.BTreeSet<IndexKey> = std.BTreeSet.new()
+        std.mem.swap(mut keys, mut seeks[k].keys)
+        t.each_equal<SqlError>(keys, acc.v) { _id, r => db.meet(steps, mut seeks, k, Env { l, r, g: none }, mut met, mut q, mut out)? }?
+        std.mem.swap(mut keys, mut seeks[k].keys)
+    } else {
+        t.each<SqlError>(acc) { _id, r => db.meet(steps, mut seeks, k, Env { l, r, g: none }, mut met, mut q, mut out)? }?
+    }
+    if s.outer && !met {
+        let env = Env { l, r: s.nulls, g: none }
+        if passes(s.after, env)? { db.pass_on(steps, mut seeks, k, env, mut q, mut out)? }
+    }
+}
+
+/// Two rows side by side: checks them, and passes them on if they match.
+@inline
+fn Db.meet(db: Db, steps: Vec<Step>, mut seeks: Vec<Seek>, k: u64, env: Env, mut met: bool, mut q: Query, mut out: std.bytes.Bytes) fails { SqlError } {
+    if passes(steps[k].on, env)? {
+        met = true
+        if passes(steps[k].after, env)? { db.pass_on(steps, mut seeks, k, env, mut q, mut out)? }
+    }
+    if q.o.full() { fail err("") }
+}
+
+@inline
+fn Db.pass_on(db: Db, steps: Vec<Step>, mut seeks: Vec<Seek>, k: u64, env: Env, mut q: Query, mut out: std.bytes.Bytes) fails { SqlError } {
+    if k + 1 == steps.len() { return q.take(env, mut out)? }
+    let l: Vec<Value> = Vec.with_capacity(env.l.len() + env.r.len())
+    for v in env.l { l.push(v.clone()) }
+    for v in env.r { l.push(v.clone()) }
+    db.join(steps, mut seeks, k + 1, l, mut q, mut out)?
+}
+
+fn fresh(n: u64) -> Vec<Total> {
+    let v: Vec<Total> = Vec.with_capacity(n)
+    for _i in 0..n { v.push(Total {}) }
+    v
+}
+
+fn passes(e: Option<Expr>, env: Env) -> bool fails { SqlError } {
+    if e is .Some(c) { truth(c, env)? ?? false } else { true }
+}
+
+/// One matching row: print it, or add it to its group.
+@inline
+fn Query.take(mut q: Query, env: Env, mut out: std.bytes.Bytes) fails { SqlError } {
+    if !q.grouped { q.o.row(env, mut out)?; return }
+    let at: u64 = 0
+    if !q.group.is_empty() {
+        q.key.clear()
+        for g in q.group {
+            let p = peek(g, env)
+            if p is .Some(v) { put_key(mut q.key, v) } else { let v = eval(g, env)?; put_key(mut q.key, v) }
+        }
+        let hit = q.slots.index_of_slice_opt(q.key.view_of())
+        if hit is .Some(i) { at = q.slots.values_view()[i] }
+        else {
+            at = q.groups.len()
+            q.slots.insert(q.key.view_of().to_vec(), at)
+            q.groups.push(Group { l: env.l.to_owned(), r: env.r.to_owned(), totals: fresh(q.aggs.len()) })
+        }
+    }
+    fold(q.aggs, mut q.groups[at].totals, env)?
+}
+
+fn fold(aggs: Vec<Aggregate>, mut totals: Vec<Total>, env: Env) fails { SqlError } {
+    for i in 0..aggs.len() {
+        let p = peek(aggs[i].arg, env)
+        if p is .Some(v) { totals[i].add(aggs[i].f, aggs[i].distinct, v)? }
+        else { let v = eval(aggs[i].arg, env)?; totals[i].add(aggs[i].f, aggs[i].distinct, v)? }
+    }
+}
+
+// ---------- writing statements ----------
+
+/// Fits a value to its column: whole numbers become REAL where needed, and nothing is guessed.
+fn fit(move v: Value, c: ColDef) -> Value fails { SqlError } {
+    match (v, c.ty) {
+        (.Null, _) => .Null,
+        (.Int(x), .Integer) => .Int(x),
+        (.Int(x), .Real) => .Real(x.to_f64()),
+        (.Real(x), .Real) => .Real(x),
+        (.Real(x), .Integer) => {
+            if x >= -9223372036854775808.0 && x < 9223372036854775808.0 && x.to_i64().to_f64() == x { return .Int(x.to_i64()) }
+            fail err("column ${c.name} holds whole numbers")
+        }
+        (.Text(_), .Text) => move v,
+        _ => fail err("wrong type for column ${c.name}"),
+    }
+}
+
+/// A new row before its values: each column's DEFAULT, or NULL.
+fn Table.blank(t: Table) -> Vec<Value> { t.defaults.map { d => if d is .Some(v) { v.clone() } else { .Null } } }
+
+fn Db.insert_row(mut db: Db, table: u64, move row: Vec<Value>) fails { SqlError } {
+    let t = db.tables[table]
+    let id: Option<i64> = .None
+    if t.pk is .Some(k) && row[k] is .Int(x) { id = .Some(x) }
+    if id.is_none() {
+        let last: Option<(i64, Vec<Value>)> = t.rows.last_key_value_cloned()
+        let next: i64 = 1
+        if last is .Some(kv) {
+            if kv.0 == std.i64.MAX { fail err("no keys left in the table") }
+            next = std.num.max(kv.0, 0) + 1
+        }
+        id = .Some(next)
+        if t.pk is .Some(k) { row[k] = .Int(next) }
+    }
+    let key = id ?? 0
+    if t.rows.contains(key) { fail err("primary key $key already exists") }
+    db.write(table, key, .Some(move row))
+}
+
+/// The rows a condition picks, found before any of them change.
+fn Db.matching(db: Db, table: u64, filter: Option<Expr>, sets: Vec<(u64, Expr)>, mut found: Vec<(i64, Vec<Value>)>) fails { SqlError } {
+    let t = db.tables[table]
+    let none: Vec<Value> = []
+    let acc = Access {}
+    if filter is .Some(f) { narrow(mut acc, t, 0, f, Env { l: none, r: none, g: none })? }
+    t.each<SqlError>(acc) { id, row =>
+        let env = Env { l: row, r: none, g: none }
+        if passes(filter, env)? {
+            let new: Vec<Value> = []
+            if !sets.is_empty() {
+                new = row.clone()
+                for s in sets { new[s.0] = fit(eval(s.1, env)?, t.cols[s.0])? }
+            }
+            found.push((id, move new))
+        }
+    }?
+}
+
+/// Whether a column is guaranteed unique: the primary key or a UNIQUE index.
+fn Table.unique_col(t: Table, col: u64) -> bool {
+    if t.pk is .Some(k) && k == col { return true }
+    for ix in t.indexes { if ix.unique && ix.col == col { return true } }
+    false
+}
+
+/// Refuses duplicate non-NULL values in one column.
+fn Table.check_unique(t: Table, col: u64) fails { SqlError } {
+    let seen: std.BTreeSet<Value> = std.BTreeSet.new()
+    t.each<SqlError>(Access {}) { _id, row =>
+        let v = row[col]
+        if !(v is .Null) && !seen.insert(v.clone()) {
+            fail err("UNIQUE constraint failed: ${t.name}.${t.cols[col].name}")
+        }
+    }?
+}
+
+/// How many rows hold this value, counting no further than two. The column must be the key or have a built index.
+fn Table.holds(t: Table, col: u64, v: Value) -> u64 {
+    if t.pk is .Some(k) && k == col { return if v is .Int(id) && t.rows.contains(id) { 1 } else { 0 } }
+    let ids: Vec<i64> = []
+    for ix in t.indexes {
+        if ix.col == col && ix.built {
+            let _ = try ix.collect(.Included(IndexKey { v: v.clone(), id: std.i64.MIN }), .Included(IndexKey { v: v.clone(), id: std.i64.MAX }), 2, mut ids)
+            break
+        }
+    }
+    ids.len()
+}
+
+fn Db.fk_failed(db: Db, ti: u64, fk: ForeignKey) -> SqlError {
+    err("FOREIGN KEY constraint failed: ${db.tables[ti].name}.${db.tables[ti].cols[fk.col].name} -> ${fk.to_table}.${fk.to_col}")
+}
+
+/// Enforces every rule on the rows of table `ti` that changed since `mark` in the undo list, as they now stand.
+fn Db.check_rules(mut db: Db, ti: u64, mark: u64) fails { SqlError } {
+    if db.undo.len() == mark { return }
+    // The tables this one points at, and the ones pointing at it: (which rule, the other table, the parent's column).
+    let up: Vec<(u64, u64, u64)> = []
+    let down: Vec<(u64, u64, u64)> = []
+    for c in 0..db.tables.len() {
+        for f in 0..db.tables[c].fks.len() {
+            let fk = db.tables[c].fks[f].clone()
+            let mine = same(fk.to_table, db.tables[ti].name)
+            if c != ti && !mine { continue }
+            let p = db.table(fk.to_table)?
+            let pc = db.tables[p].col(fk.to_col)?
+            for k in 0..db.tables[p].indexes.len() { if db.tables[p].indexes[k].col == pc { db.tables[p].build(k) } }
+            if c == ti { up.push((f, p, pc)) }
+            if mine { down.push((f, c, pc)) }
+        }
+    }
+    for k in 0..db.tables[ti].indexes.len() { if db.tables[ti].indexes[k].unique { db.tables[ti].build(k) } }
+    let checks: Vec<Expr> = []
+    for text in db.tables[ti].checks {
+        let sc = Scope { tables: [ti], names: [db.tables[ti].name.clone()], aggs: [], grouped: false }
+        checks.push(bind(db, mut sc, parse_expr(text)?)?)
+    }
+
+    let t = db.tables[ti]
+    let none: Vec<Value> = []
+    // For each rule in `down`, the parent values this statement took away.
+    let gone: Vec<std.BTreeSet<Value>> = []
+    for _d in down { gone.push(std.BTreeSet.new()) }
+    for u in mark..db.undo.len() {
+        let .Row { id, old, .. } = db.undo[u] else { continue }
+        if old is .Some(o) {
+            for d in 0..down.len() {
+                let v = o[down[d].2]
+                if !(v is .Null) && t.holds(down[d].2, v) == 0 { let _ = gone[d].insert(v.clone()) }
+            }
+        }
+        let now = t.rows.get_view(id)
+        let .Some(row) = now else { continue }
+        for i in 0..t.not_null.len() {
+            if t.not_null[i] && row[i] is .Null { fail err("NOT NULL constraint failed: ${t.name}.${t.cols[i].name}") }
+        }
+        for ix in t.indexes {
+            if ix.unique && !(row[ix.col] is .Null) && t.holds(ix.col, row[ix.col]) > 1 {
+                fail err("UNIQUE constraint failed: ${t.name}.${t.cols[ix.col].name}")
+            }
+        }
+        for i in 0..checks.len() {
+            if truth(checks[i], Env { l: row, r: none, g: none })? is .Some(false) { fail err("CHECK constraint failed: ${t.checks[i]}") }
+        }
+        for r in up {
+            let v = row[t.fks[r.0].col]
+            if !(v is .Null) && db.tables[r.1].holds(r.2, v) == 0 { fail db.fk_failed(ti, t.fks[r.0]) }
+        }
+    }
+    // shortcut: reads the whole child table, use an index on its column if deleting parents one by one gets slow
+    for d in 0..down.len() {
+        if gone[d].is_empty() { continue }
+        let child = db.tables[down[d].1]
+        let fk = child.fks[down[d].0]
+        child.each<SqlError>(Access {}) { _id, row =>
+            if gone[d].contains(row[fk.col]) { fail db.fk_failed(down[d].1, fk) }
+        }?
+    }
+}
+
+fn Db.run(mut db: Db, move stmt: Stmt, mut out: std.bytes.Bytes) fails { SqlError } {
+    let mark = db.undo.len()
+    match move stmt {
+        .Select(s) => { let _ = db.select(move s, false, mut out)? }
+        .Insert { table, cols, rows } => {
+            let ti = db.table(table)?
+            let to: Vec<u64> = []
+            for c in cols {
+                let k = db.tables[ti].col(c)?
+                if to.contains(k) { fail err("column $c is listed twice") }
+                to.push(k)
+            }
+            let width = db.tables[ti].cols.len()
+            if cols.is_empty() { for k in 0..width { to.push(k) } }
+            let none: Vec<Value> = []
+            let sc = Scope { tables: [], names: [], aggs: [], grouped: false }
+            for exprs in move rows {
+                if exprs.len() != to.len() { fail err("expected ${to.len()} values, got ${exprs.len()}") }
+                let row = db.tables[ti].blank()
+                let n: u64 = 0
+                for e in move exprs {
+                    let v: Value = match move e {
+                        .Lit(x) => move x,
+                        other => { let b = bind(db, mut sc, move other)?; eval(b, Env { l: none, r: none, g: none })? }
+                    }
+                    row[to[n]] = fit(move v, db.tables[ti].cols[to[n]])?
+                    n += 1
+                }
+                db.insert_row(ti, move row)?
+            }
+            db.check_rules(ti, mark)?
+        }
+        .Update { table, sets, filter } => {
+            let ti = db.table(table)?
+            let sc = Scope { tables: [ti], names: [db.tables[ti].name.clone()], aggs: [], grouped: false }
+            let bound: Vec<(u64, Expr)> = []
+            for s in sets { bound.push((db.tables[ti].col(s.col)?, bind(db, mut sc, s.e.clone())?)) }
+            let cond: Option<Expr> = .None
+            if filter is .Some(f) { cond = .Some(bind(db, mut sc, f.clone())?) }
+            let found: Vec<(i64, Vec<Value>)> = []
+            if cond is .Some(c) { db.tables[ti].build_for(0, c, false) }
+            db.matching(ti, cond, bound, mut found)?
+            let pk = db.tables[ti].pk
+            let moves = false
+            for b in bound { if pk is .Some(k) && k == b.0 { moves = true } }
+            if moves {
+                for f in found { db.write(ti, f.0, .None) }
+                for f in move found {
+                    let (_id, row) = move f
+                    if pk is .Some(k) && row[k] is .Null { fail err("a primary key cannot be NULL") }
+                    db.insert_row(ti, move row)?
+                }
+            } else {
+                for f in move found { let (id, row) = move f; db.write(ti, id, .Some(move row)) }
+            }
+            db.check_rules(ti, mark)?
+        }
+        .Delete { table, filter } => {
+            let ti = db.table(table)?
+            let sc = Scope { tables: [ti], names: [db.tables[ti].name.clone()], aggs: [], grouped: false }
+            let cond: Option<Expr> = .None
+            if filter is .Some(f) { cond = .Some(bind(db, mut sc, f.clone())?) }
+            let found: Vec<(i64, Vec<Value>)> = []
+            if cond is .Some(c) { db.tables[ti].build_for(0, c, false) }
+            db.matching(ti, cond, [], mut found)?
+            for f in found { db.write(ti, f.0, .None) }
+            db.check_rules(ti, mark)?
+        }
+        .CreateTable { name, cols, pk, not_null, uniques, defaults, checks, fks, if_new } => {
+            for t in db.tables { if same(t.name, name) { if if_new { return }; fail err("table $name already exists") } }
+            // DEFAULT values are constants: fit them to their column now.
+            let defaults_v: Vec<Option<Value>> = []
+            let di: u64 = 0
+            for d in move defaults {
+                match move d {
+                    .Some(e) => {
+                        let sc = Scope { tables: [], names: [], aggs: [], grouped: false }
+                        let b = bind(db, mut sc, move e)?
+                        let none: Vec<Value> = []
+                        let v = eval(b, Env { l: none, r: none, g: none })?
+                        defaults_v.push(.Some(fit(move v, cols[di])?))
+                    }
+                    .None => defaults_v.push(.None),
+                }
+                di += 1
+            }
+            let t = Table { name: name.clone(), cols, pk, rows: std.BTreeMap.new(), indexes: [],
+                not_null, defaults: defaults_v, checks, fks }
+            for c in uniques { t.indexes.push(Index { name: "", col: c, unique: true, built: true, keys: std.BTreeSet.new() }) }
+            db.tables.push(move t)
+            db.undo.push(.Table)
+            let ti = db.tables.len() - 1
+            // CHECK may only read this table's columns, and must parse.
+            for ci in 0..db.tables[ti].checks.len() {
+                let raw = parse_expr(db.tables[ti].checks[ci].clone())?
+                let sc = Scope { tables: [ti], names: [db.tables[ti].name.clone()], aggs: [], grouped: false }
+                let _ = bind(db, mut sc, raw)?
+            }
+            // FOREIGN KEY must point at a PRIMARY KEY or UNIQUE column of a real table.
+            for fi in 0..db.tables[ti].fks.len() {
+                let to_table = db.tables[ti].fks[fi].to_table.clone()
+                let to_col = db.tables[ti].fks[fi].to_col.clone()
+                let parent: Option<u64> = .None
+                for pi in 0..db.tables.len() { if same(db.tables[pi].name, to_table) { parent = .Some(pi) } }
+                let .Some(pi) = parent else { fail err("foreign key refers to unknown table: $to_table") }
+                let cname: str = if to_col.is_empty() {
+                    let .Some(k) = db.tables[pi].pk else { fail err("foreign key to $to_table needs a column: it has no primary key") }
+                    db.tables[pi].cols[k].name.clone()
+                } else { to_col }
+                let pcol = db.tables[pi].col(cname.clone())?
+                if !db.tables[pi].unique_col(pcol) { fail err("foreign key must refer to a PRIMARY KEY or UNIQUE column: $to_table.$cname") }
+                if db.tables[pi].cols[pcol].ty != db.tables[ti].cols[db.tables[ti].fks[fi].col].ty { fail err("foreign key must have the same type as $to_table.$cname") }
+                db.tables[ti].fks[fi].to_col = cname
+            }
+            put_table(mut db.redo, db.tables[ti])
+            put_constraints(mut db.redo, ti, db.tables[ti])
+            for ix in db.tables[ti].indexes { put_index(mut db.redo, ti, ix.name, ix.col, ix.unique) }
+        }
+        .DropTable { name, if_there } => {
+            let at = db.tables.len()
+            for i in 0..db.tables.len() { if same(db.tables[i].name, name) { at = i } }
+            if at == db.tables.len() { if if_there { return }; fail err("no such table: $name") }
+            for ti in 0..db.tables.len() {
+                if ti == at { continue }
+                for f in db.tables[ti].fks {
+                    if same(f.to_table, db.tables[at].name) { fail err("cannot drop table $name: ${db.tables[ti].name} refers to it") }
+                }
+            }
+            db.redo.push_byte(OP_DROP)
+            db.redo.push_u32_le(at.to_u32())
+            let gone: Option<Table> = try db.tables.remove(at)
+            if move gone is .Some(t) { db.undo.push(.Drop { at, t: [move t] }) }
+        }
+        .CreateIndex { name, table, col, unique } => {
+            for t in db.tables { for ix in t.indexes { if same(ix.name, name) { fail err("index $name already exists") } } }
+            let ti = db.table(table)?
+            let c = db.tables[ti].col(col)?
+            if unique { db.tables[ti].check_unique(c)? }
+            put_index(mut db.redo, ti, name, c, unique)
+            db.tables[ti].indexes.push(Index { name, col: c, unique, built: true, keys: db.tables[ti].keys_of(c) })
+            db.undo.push(.Index { table: ti })
+        }
+        .ShowTables => for t in db.tables { out.push_str("=${t.name}\t${t.rows.len()}\n") },
+        .ShowColumns { table } => {
+            let t = db.tables[db.table(table)?]
+            for i in 0..t.cols.len() {
+                let ty = match t.cols[i].ty { .Integer => "INTEGER", .Real => "REAL", .Text => "TEXT" }
+                let key: u64 = if t.pk is .Some(k) && k == i { 1 } else { 0 }
+                let indexed: u64 = 0
+                for ix in t.indexes { if ix.col == i { indexed = 1 } }
+                out.push_str("=${t.cols[i].name}\t$ty\t$key\t$indexed\n")
+            }
+        }
+        .ShowConstraints { table } => {
+            if table is .Some(want) { let _ = db.table(want)? }
+            for ti in 0..db.tables.len() {
+                let t = db.tables[ti]
+                if table is .Some(want) && !same(t.name, want) { continue }
+                if t.pk is .Some(k) { out.push_str("=${t.name}\tPRIMARY KEY\t${t.cols[k].name}\t\n") }
+                for i in 0..t.cols.len() {
+                    if t.not_null[i] { out.push_str("=${t.name}\tNOT NULL\t${t.cols[i].name}\t\n") }
+                    if t.defaults[i] is .Some(v) {
+                        out.push_str("=${t.name}\tDEFAULT\t${t.cols[i].name}\t")
+                        print_value(mut out, v)
+                        out.push_byte('\n')
+                    }
+                }
+                for ix in t.indexes { if ix.name.is_empty() { out.push_str("=${t.name}\tUNIQUE\t${t.cols[ix.col].name}\t\n") } }
+                for c in t.checks {
+                    out.push_str("=${t.name}\tCHECK\t\t")
+                    print_value(mut out, .Text(c.clone()))
+                    out.push_byte('\n')
+                }
+                for f in t.fks { out.push_str("=${t.name}\tFOREIGN KEY\t${t.cols[f.col].name}\t${f.to_table}.${f.to_col}\n") }
+                for ix in t.indexes {
+                    if ix.unique && !ix.name.is_empty() { out.push_str("=${t.name}\tUNIQUE INDEX\t${t.cols[ix.col].name}\t${ix.name}\n") }
+                }
+            }
+        }
+        .ShowIndexes { table } => {
+            if table is .Some(want) { let _ = db.table(want)? }
+            for ti in 0..db.tables.len() {
+                let t = db.tables[ti]
+                if table is .Some(want) && !same(t.name, want) { continue }
+                for ix in t.indexes {
+                    if ix.name.is_empty() { continue }
+                    let u: u64 = if ix.unique { 1 } else { 0 }
+                    out.push_str("=${t.name}\t${ix.name}\t${t.cols[ix.col].name}\t$u\n")
+                }
+            }
+        }
+        .ShowStatistics { table } => {
+            if table is .Some(want) { let _ = db.table(want)? }
+            for ti in 0..db.tables.len() {
+                let t = db.tables[ti]
+                if table is .Some(want) && !same(t.name, want) { continue }
+                for col in 0..t.cols.len() {
+                    let seen: std.BTreeSet<Value> = std.BTreeSet.new()
+                    let nulls: u64 = 0
+                    t.rows.for_each { _id, row =>
+                        let v = row[col]
+                        if v is .Null { nulls += 1 } else { let _ = seen.insert(v.clone()) }
+                    }
+                    out.push_str("=${t.name}\t${t.cols[col].name}\t${t.rows.len()}\t${seen.len()}\t$nulls\n")
+                }
+            }
+        }
+        .Begin | .Commit | .Rollback => {}
+    }
+}
+
+/// Runs one statement and appends its rows to `out`. True means `db.redo` must now reach the disk
+/// before the statement is acknowledged. After an error, nothing the statement did remains.
+pub fn Db.execute(mut db: Db, sql: str, mut out: std.bytes.Bytes) -> bool fails { SqlError } {
+    let Parsed { stmt, subs } = parse(sql)?
+    if stmt is .Begin {
+        if db.in_tx { fail err("a transaction is already open") }
+        db.in_tx = true
+        return false
+    }
+    if stmt is .Commit | .Rollback {
+        if !db.in_tx { fail err("no transaction is open") }
+        db.in_tx = false
+        if stmt is .Commit { return true }
+        db.unwind(0)
+        db.redo.clear()
+        return false
+    }
+    let undo = db.undo.len()
+    let redo = db.redo.len()
+    let text = out.len()
+    db.base = db.tables.len()
+    // Only these change which tables there are, and they have no subqueries.
+    let keep = if stmt is .CreateTable { .. } | .DropTable { .. } { db.base + 1 } else { db.base }
+    try { db.fill(move subs)?; db.run(move stmt, mut out)?; db.tables.truncate(keep) } catch {
+        SqlError { msg } => {
+            db.tables.truncate(keep)
+            db.unwind(undo)
+            db.redo.truncate(redo)
+            out.truncate(text)
+            fail SqlError { msg }
+        }
+    }
+    !db.in_tx && !db.redo.is_empty()
+}

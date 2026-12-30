@@ -1,0 +1,248 @@
+namespace bloodrow
+
+const FILE: str = "t.db"
+
+/// Three rows a transaction, over enough of them to rewrite the file part-way when `tidy` is on.
+fn write_some(mut acked: i64, tidy: bool) needs { std.sys.Fs } fails { std.sys.IoError, Damaged, SqlError } {
+    let db = open(FILE)?
+    let out = std.bytes.Bytes.new()
+    for n in 1..=4i64 {
+        let _ = db.execute("BEGIN", mut out)?
+        for k in 0..3i64 { let _ = db.execute("INSERT INTO t VALUES (${n * 3 + k}, 'a value long enough to tear')", mut out)? }
+        if db.execute("COMMIT", mut out)? { db.commit(FILE)? }
+        acked = n
+        if tidy && n == 2 { db.rewrite(FILE)? }
+    }
+}
+
+fn prepare() needs { std.sys.Fs } fails { std.sys.IoError, Damaged, SqlError } {
+    let db = open(FILE)?
+    let out = std.bytes.Bytes.new()
+    if db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)", mut out)? { db.commit(FILE)? }
+}
+
+/// How many whole transactions survived, or .None if one is torn or the file is refused.
+fn survivors() -> Option<i64> needs { std.sys.Fs } {
+    try {
+        let db = open(FILE)?
+        let rows = db.tables[0].rows.len().to_i64()
+        for id in 3..3 + rows { if !db.tables[0].rows.contains(id) { return .None } }
+        if rows % 3 == 0 { .Some(rows / 3) } else { .None }
+    } catch { std.sys.IoError { .. } => .None, Damaged { .. } => .None }
+}
+
+/// Cuts the power before and after every disk write, with several ways for unsynced bytes to land.
+fn sweep(tidy: bool) -> u64 needs { std.sim.Disk, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, Damaged, SqlError } {
+    let checks: u64 = 0
+    let at: u64 = 1
+    while true {
+        let hit = false
+        for before in [true, false] {
+            for seed in 0..8u64 {
+                let _ = std.sim.Disk.run(.Reset)?
+                prepare()?
+                let _ = std.sim.Disk.run(.Cut { at, before })?
+                let acked: i64 = 0
+                let ended = try { write_some(mut acked, tidy)?; true } catch { std.sys.IoError { .. } => false, _ => ? }
+                hit = !ended
+                let _ = std.sim.Disk.run(.CutCrash { seed })?
+                let got = survivors()
+                let .Some(n) = got else { std.test.fail_msg("cut at write $at: refused or torn"); return checks }
+                if n < acked || n > acked + 1 { std.test.fail_msg("cut at write $at: $acked acknowledged, $n survived") }
+                checks += 1
+            }
+        }
+        if !hit { return checks }
+        at += 1
+    }
+    checks
+}
+
+test "no power cut loses or tears a commit" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        assert sweep(false)? > 100
+        assert sweep(true)? > 100
+    }
+}
+
+test "damage before good data is refused, a torn tail is cut" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let acked: i64 = 0
+        write_some(mut acked, false)?
+        let good = std.sys.Fs.read(FILE)?
+
+        let torn = good.view_of()[0..good.len() - 5].to_vec()
+        std.sys.Fs.write(FILE, torn)?
+        assert (survivors() ?? 0) == 3
+        // The cut was saved, so the next commit lands on clean ground.
+        assert std.sys.Fs.read(FILE)?.len() < torn.len()
+
+        let hurt = good.clone()
+        let mid = good.len() / 2
+        hurt[mid] = hurt[mid] ^ 1
+        std.sys.Fs.write(FILE, hurt)?
+        let reopened: Option<Db> = try open(FILE)
+        assert reopened.is_none()
+        // Refusing must not change the file.
+        assert std.sys.Fs.read(FILE)?.view_of().eq(hurt)
+    }
+}
+
+test "every damaged bit of the last commit is reported and its bytes kept" {
+    provide { std.sys.MemFs } {
+        prepare()?
+        let before = std.sys.Fs.read(FILE)?.len()
+        let acked: i64 = 0
+        write_some(mut acked, false)?
+        let good = std.sys.Fs.read(FILE)?
+        let each = (good.len() - before) / 4
+        let at = good.len() - each
+        let n: u64 = 0
+        for i in at..good.len() {
+            for bit in 0..8u64 {
+                let hurt = good.clone()
+                hurt[i] = hurt[i] ^ (1u64 << bit).to_u8()
+                std.sys.Fs.write(FILE, hurt)?
+                let db = open(FILE)?
+                n += 1
+                assert db.tables[0].rows.len() == 9
+                assert (db.cut.clone() ?? "") == "$FILE.cut$n"
+                assert std.sys.Fs.read("$FILE.cut$n")?.view_of().eq(hurt[at..hurt.len()])
+            }
+        }
+        assert n > 1000
+    }
+}
+
+const PACKED: [str; 4] = [
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, r REAL, s TEXT)",
+    "CREATE INDEX i ON t (a)",
+    "CREATE TABLE empty (x TEXT)",
+    "INSERT INTO t VALUES (-9223372036854775808, 9223372036854775807, -0.5, ''), (0, NULL, NULL, NULL), (7, -9223372036854775808, 1e300, 'Zoë'), (9223372036854775807, 7, 0.1, 'x')",
+]
+const ASK: [str; 5] = ["SHOW TABLES", "SHOW COLUMNS FROM t", "SELECT * FROM t ORDER BY id", "SELECT id FROM t WHERE a = 7", "SELECT * FROM empty"]
+
+fn fill() needs { std.sys.Fs } fails { std.sys.IoError, Damaged, SqlError } {
+    let db = open(FILE)?
+    let out = std.bytes.Bytes.new()
+    for sql in PACKED { go(mut db, sql, mut out)? }
+    db.rewrite(FILE)?
+}
+
+test "packing keeps every value, and changes after it land on top" {
+    provide { std.sys.MemFs } {
+        fill()?
+        let db = open(FILE)?
+        assert !db.tables[0].indexes[0].built
+        let out = std.bytes.Bytes.new()
+        go(mut db, "UPDATE t SET a = 7 WHERE id = 0", mut out)?
+        go(mut db, "DELETE FROM t WHERE id = 7", mut out)?
+        db = open(FILE)?
+        for sql in ASK { go(mut db, sql, mut out)? }
+        assert !db.tables[0].indexes[0].built
+        // Enough questions build the index, and the answer stays the same. Keys at both ends of the range read backwards too.
+        let more = std.bytes.Bytes.new()
+        for _i in 0..5 { go(mut db, ASK[3], mut more)? }
+        assert db.tables[0].indexes[0].built
+        assert more.to_str()? == "=0\n=9223372036854775807\n".repeat(5)
+        let back = std.bytes.Bytes.new()
+        go(mut db, "SELECT id FROM t ORDER BY id DESC LIMIT 9", mut back)?
+        assert back.to_str()? == "=9223372036854775807\n=0\n=-9223372036854775808\n"
+        assert out.to_str()? == "=t\t3\n=empty\t0\n=id\tINTEGER\t1\t0\n=a\tINTEGER\t0\t1\n=r\tREAL\t0\t0\n=s\tTEXT\t0\t0\n=-9223372036854775808\t9223372036854775807\t-0.5\t\n=0\t7\t\\N\t\\N\n=9223372036854775807\t7\t0.1\tx\n=0\n=9223372036854775807\n"
+    }
+}
+
+test "damage to the packed tables is refused, and never crashes the reader" {
+    provide { std.sys.MemFs } {
+        fill()?
+        let good = std.sys.Fs.read(FILE)?
+        for i in 0..good.len() {
+            let hurt = good.clone()
+            hurt[i] = hurt[i] ^ 1
+            std.sys.Fs.write(FILE, hurt)?
+            let opened: Option<Db> = try open(FILE)
+            assert opened.is_none()
+            assert std.sys.Fs.read(FILE)?.view_of().eq(hurt)
+        }
+        // Past the checksum too: a wrong byte may be read as another value, but must not trap.
+        let at = MARK.len() + HEAD
+        for i in at..good.len() {
+            for x in [1u8, 128, 255] {
+                let body = good[at..good.len()].to_vec()
+                body[i - at] = body[i - at] ^ x
+                let db = Db {}
+                let _ = try db.replay(body)
+            }
+        }
+    }
+}
+
+test "closing packs a file with enough loose rows, without its open transaction" {
+    provide { std.sys.MemFs } {
+        let old = std.bytes.Bytes.new()
+        old.push_str(MARK)
+        frame(mut old, [OP_BASE])
+        let body = std.bytes.Bytes.new()
+        put_table(mut body, Table { name: "t", cols: [ColDef { name: "n", ty: .Integer }], pk: .None, rows: std.BTreeMap.new(), indexes: [] })
+        put_index(mut body, 0, "i", 0, false)
+        for n in 1..=2000i64 { put_row(mut body, 0, n, [.Int(n * 2)]) }
+        frame(mut old, body.view_of())
+        std.sys.Fs.write(FILE, old.view_of().to_vec())?
+        let db = open(FILE)?
+        let out = std.bytes.Bytes.new()
+        // An open transaction must not be packed.
+        let _ = db.execute("BEGIN", mut out)?
+        let _ = db.execute("DELETE FROM t WHERE n > 100", mut out)?
+        db.close(FILE)
+        let now = std.sys.Fs.read(FILE)?
+        assert now[0..8].eq(MARK) && now.len() * 5 < old.len()
+        db = open(FILE)?
+        go(mut db, "SELECT COUNT(*), SUM(n) FROM t", mut out)?
+        go(mut db, "SELECT n FROM t WHERE n = 44", mut out)?
+        assert out.to_str()? == "=2000\t4002000\n=44\n"
+    }
+}
+
+/// Runs and commits, as main does.
+fn go(mut db: Db, sql: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, SqlError } {
+    if db.execute(sql, mut out)? { db.commit(FILE)? }
+}
+
+test "constraints survive packing and reopening" {
+    provide { std.sys.MemFs } {
+        let db = open(FILE)?
+        let out = std.bytes.Bytes.new()
+        go(mut db, "CREATE TABLE p (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE)", mut out)?
+        go(mut db, "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id), n INTEGER DEFAULT 3 CHECK (n > 0))", mut out)?
+        go(mut db, "INSERT INTO p VALUES (1, 'a')", mut out)?
+        go(mut db, "INSERT INTO c (id, pid) VALUES (1, 1)", mut out)?
+        db.rewrite(FILE)?
+        db = open(FILE)?
+        assert (try db.execute("INSERT INTO p VALUES (2, 'a')", mut out)) is .Err(_)
+        assert (try db.execute("INSERT INTO c (id, pid) VALUES (2, 99)", mut out)) is .Err(_)
+        assert (try db.execute("DELETE FROM p WHERE id = 1", mut out)) is .Err(_)
+        assert (try db.execute("INSERT INTO c (id, pid, n) VALUES (2, 1, 0)", mut out)) is .Err(_)
+        out.clear()
+        go(mut db, "SELECT id, pid, n FROM c ORDER BY id", mut out)?
+        assert out.to_str()? == "=1\t1\t3\n"
+    }
+}
+
+test "a failed statement leaves nothing, a rollback restores rows and indexes" {
+    provide { std.sys.MemFs } {
+        let db = open(FILE)?
+        let out = std.bytes.Bytes.new()
+        go(mut db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)", mut out)?
+        go(mut db, "CREATE INDEX i ON t (a)", mut out)?
+        go(mut db, "INSERT INTO t VALUES (1, 5), (2, 5)", mut out)?
+        assert (try db.execute("INSERT INTO t VALUES (3, 5), (1, 9)", mut out)) is .Err(_)
+        assert db.redo.is_empty()
+        go(mut db, "BEGIN", mut out)?
+        go(mut db, "UPDATE t SET a = 6", mut out)?
+        go(mut db, "ROLLBACK", mut out)?
+        go(mut db, "SELECT id FROM t WHERE a = 5 ORDER BY id", mut out)?
+        go(mut db, "SELECT id FROM t WHERE a = 6", mut out)?
+        assert out.to_str()? == "=1\n=2\n"
+    }
+}

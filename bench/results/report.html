@@ -1,0 +1,281 @@
+<!doctype html><html lang=en-GB><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Bloodrow v0.1.0 benchmarks</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#FFF3E8,#0A0405);--panel:light-dark(#fffaf5,#160B0D);--ink:light-dark(#0A0405,#FFF3E8);
+--soft:light-dark(#6b5650,#b39f98);--line:light-dark(#e6d3c6,#3a2226);--m0:light-dark(#DC1F3A,#FF5A6E);--m1:light-dark(#2a78d6,#3987e5);--m2:light-dark(#eda100,#c98500)}
+*{box-sizing:border-box}body{margin:0 auto;max-width:68rem;padding:1.5rem 1rem 4rem;background:var(--bg);color:var(--ink);font:15px/1.55 Inter,system-ui,sans-serif}
+h1{font-size:1.9rem;line-height:1.2;margin:.2rem 0 .6rem;text-wrap:balance}h2{font-size:1.15rem;margin:2.2rem 0 .2rem}p{max-width:46rem;margin:.3rem 0}.soft{color:var(--soft)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:.7rem;margin:1.3rem 0}.tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.8rem 1rem}
+.tile b{display:block;font-size:1.75rem;line-height:1.2}.tile span{color:var(--soft);font-size:.85rem}
+.key{position:sticky;top:0;background:var(--bg);display:flex;flex-wrap:wrap;gap:.3rem 1.2rem;padding:.6rem 0;border-bottom:1px solid var(--line);z-index:1}.key span{display:flex;align-items:center;gap:.4rem}
+svg{display:block;width:100%;height:auto;overflow:visible}svg text{fill:var(--ink);font:13px Inter,system-ui,sans-serif}svg .tick{fill:var(--soft);font-size:11px}svg .grid{stroke:var(--line)}svg .link{stroke:var(--line);stroke-width:2}
+.m0{fill:var(--m0)}.m1{fill:var(--m1)}.m2{fill:var(--m2)}.m3{fill:var(--bg);stroke:var(--m0);stroke-width:2}.dot{stroke:var(--bg);stroke-width:1.5}.m3.dot{stroke:var(--m0);stroke-width:2}
+.row:hover .hit,.row:focus .hit{fill:var(--panel)}.row{outline:none}.hit{fill:transparent}
+.scroll{overflow-x:auto}.scroll>svg{min-width:42rem}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:.88rem}td,th{padding:.3rem .6rem;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}td:first-child,th:first-child{text-align:left}.best{font-weight:700}
+details{margin:.4rem 0 0}summary{cursor:pointer;color:var(--soft)}#tip{position:fixed;pointer-events:none;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:.5rem .7rem;font-size:.85rem;box-shadow:0 4px 18px #0003;white-space:pre;z-index:2}
+</style><h1>Bloodrow v0.1.0 against SQLite, DuckDB</h1>
+<p>42 tests on 100,000 orders. Every answer is checked against SQLite's, and each time is the median of 5 runs, with the engines taking turns to go first.</p>
+<p class=soft>Linux cloud machine x86_64, 4 cores, 2026-12-30. "Times the speed" is a geometric mean. Bloodrow holds the whole database in memory and does far less than the others, so this is not like for like.</p>
+<div class=tiles><div class=tile><b>1.8x</b>the speed of SQLite<br><span>quicker on 32 of 42 tests</span></div><div class=tile><b>7.5x</b>the speed of DuckDB<br><span>quicker on 25 of 40 tests</span></div><div class=tile><b>0.82 MB</b>on disk<br><span>SQLite 5.3 MB · DuckDB 5.26 MB</span></div></div><div class=key><span><svg viewBox='-9 -9 18 18' style='width:18px'><circle class='m0 dot' cx='0.0' cy='0' r='6'/></svg>Bloodrow v0.1.0</span><span><svg viewBox='-9 -9 18 18' style='width:18px'><rect class='m1 dot' x='-5.0' y='-5' width='10' height='10' rx='1.5'/></svg>SQLite</span><span><svg viewBox='-9 -9 18 18' style='width:18px'><path class='m2 dot' d='M0.0 -7l7 7l-7 7l-7 -7z'/></svg>DuckDB</span><span class=soft>Further left is quicker. Each gridline is ten times the last.</span></div>
+<h2>Everyday questions</h2><p class=soft>Bloodrow v0.1.0: 2x the speed of SQLite, 40x the speed of DuckDB.</p><div class=scroll><svg viewBox='0 0 980 300' role='group' aria-label='Time taken, shorter is better'><line class='grid' x1='190.0' x2='190.0' y1='0' y2='278'/><text class='tick' text-anchor='middle' x='190.0' y='293'>100 µs</text><line class='grid' x1='318.3' x2='318.3' y1='0' y2='278'/><text class='tick' text-anchor='middle' x='318.3' y='293'>1 ms</text><line class='grid' x1='446.7' x2='446.7' y1='0' y2='278'/><text class='tick' text-anchor='middle' x='446.7' y='293'>10 ms</text><line class='grid' x1='575.0' x2='575.0' y1='0' y2='278'/><text class='tick' text-anchor='middle' x='575.0' y='293'>100 ms</text><line class='grid' x1='703.3' x2='703.3' y1='0' y2='278'/><text class='tick' text-anchor='middle' x='703.3' y='293'>1.00 s</text><line class='grid' x1='831.7' x2='831.7' y1='0' y2='278'/><text class='tick' text-anchor='middle' x='831.7' y='293'>10.00 s</text><line class='grid' x1='960.0' x2='960.0' y1='0' y2='278'/><text class='tick' text-anchor='middle' x='960.0' y='293'>100.00 s</text><g class='row' tabindex='0' role='img' aria-label='count all
+Bloodrow v0.1.0: 837 µs
+SQLite: 3.83 ms
+DuckDB: 51.9 ms' data-tip='count all
+Bloodrow v0.1.0: 837 µs
+SQLite: 3.83 ms
+DuckDB: 51.9 ms'><rect class='hit' x='0' y='0' width='980' height='30' rx='6'/><text x='8' y='19'>count all</text><line class='link' x1='308.4' x2='538.5' y1='15' y2='15'/><path class='m2 dot' d='M538.5 8l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='388.2' y='10' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='308.4' cy='15' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='newest id
+Bloodrow v0.1.0: 808 µs
+SQLite: 2.23 ms
+DuckDB: 54.8 ms' data-tip='newest id
+Bloodrow v0.1.0: 808 µs
+SQLite: 2.23 ms
+DuckDB: 54.8 ms'><rect class='hit' x='0' y='30' width='980' height='30' rx='6'/><text x='8' y='49'>newest id</text><line class='link' x1='306.5' x2='541.5' y1='45' y2='45'/><path class='m2 dot' d='M541.5 38l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='358.1' y='40' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='306.5' cy='45' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='first page
+Bloodrow v0.1.0: 1.65 ms
+SQLite: 5.36 ms
+DuckDB: 320 ms' data-tip='first page
+Bloodrow v0.1.0: 1.65 ms
+SQLite: 5.36 ms
+DuckDB: 320 ms'><rect class='hit' x='0' y='60' width='980' height='30' rx='6'/><text x='8' y='79'>first page</text><line class='link' x1='346.1' x2='639.9' y1='75' y2='75'/><path class='m2 dot' d='M639.9 68l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='406.9' y='70' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='346.1' cy='75' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='newest page
+Bloodrow v0.1.0: 1.63 ms
+SQLite: 5.05 ms
+DuckDB: 1.25 s' data-tip='newest page
+Bloodrow v0.1.0: 1.63 ms
+SQLite: 5.05 ms
+DuckDB: 1.25 s'><rect class='hit' x='0' y='90' width='980' height='30' rx='6'/><text x='8' y='109'>newest page</text><line class='link' x1='345.6' x2='715.6' y1='105' y2='105'/><path class='m2 dot' d='M715.6 98l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='403.6' y='100' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='345.6' cy='105' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='list of keys
+Bloodrow v0.1.0: 1.02 ms
+SQLite: 3.83 ms
+DuckDB: 145 ms' data-tip='list of keys
+Bloodrow v0.1.0: 1.02 ms
+SQLite: 3.83 ms
+DuckDB: 145 ms'><rect class='hit' x='0' y='120' width='980' height='30' rx='6'/><text x='8' y='139'>list of keys</text><line class='link' x1='319.4' x2='595.6' y1='135' y2='135'/><path class='m2 dot' d='M595.6 128l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='388.1' y='130' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='319.4' cy='135' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='either key
+Bloodrow v0.1.0: 1.28 ms
+SQLite: 4.38 ms
+DuckDB: 248 ms' data-tip='either key
+Bloodrow v0.1.0: 1.28 ms
+SQLite: 4.38 ms
+DuckDB: 248 ms'><rect class='hit' x='0' y='150' width='980' height='30' rx='6'/><text x='8' y='169'>either key</text><line class='link' x1='332.0' x2='625.7' y1='165' y2='165'/><path class='m2 dot' d='M625.7 158l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='395.6' y='160' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='332.0' cy='165' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='index range
+Bloodrow v0.1.0: 32.7 ms
+SQLite: 14.1 ms
+DuckDB: 175 ms' data-tip='index range
+Bloodrow v0.1.0: 32.7 ms
+SQLite: 14.1 ms
+DuckDB: 175 ms'><rect class='hit' x='0' y='180' width='980' height='30' rx='6'/><text x='8' y='199'>index range</text><line class='link' x1='465.8' x2='606.3' y1='195' y2='195'/><path class='m2 dot' d='M606.3 188l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='460.8' y='190' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='512.7' cy='195' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='orders of user
+Bloodrow v0.1.0: 24.9 ms
+SQLite: 3.3 ms
+DuckDB: 189 ms' data-tip='orders of user
+Bloodrow v0.1.0: 24.9 ms
+SQLite: 3.3 ms
+DuckDB: 189 ms'><rect class='hit' x='0' y='210' width='980' height='30' rx='6'/><text x='8' y='229'>orders of user</text><line class='link' x1='384.8' x2='610.4' y1='225' y2='225'/><path class='m2 dot' d='M610.4 218l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='379.8' y='220' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='497.5' cy='225' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='distinct values
+Bloodrow v0.1.0: 27.9 ms
+SQLite: 148 ms
+DuckDB: 10.7 ms' data-tip='distinct values
+Bloodrow v0.1.0: 27.9 ms
+SQLite: 148 ms
+DuckDB: 10.7 ms'><rect class='hit' x='0' y='240' width='980' height='30' rx='6'/><text x='8' y='259'>distinct values</text><line class='link' x1='450.3' x2='597.0' y1='255' y2='255'/><path class='m2 dot' d='M450.3 248l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='592.0' y='250' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='503.8' cy='255' r='6'/></g></svg></div><details><summary>Numbers</summary><div class=scroll><table><tr><th>Test<th>Bloodrow v0.1.0<th>SQLite<th>DuckDB<th>Bloodrow v0.1.0 with 10x the rows<tr><td>count all<td class=best>837 µs<td class=n>3.83 ms<td class=n>51.9 ms<td>1.2x longer<tr><td>newest id<td class=best>808 µs<td class=n>2.23 ms<td class=n>54.8 ms<td>1.1x longer<tr><td>first page<td class=best>1.65 ms<td class=n>5.36 ms<td class=n>320 ms<td>1x longer<tr><td>newest page<td class=best>1.63 ms<td class=n>5.05 ms<td class=n>1.25 s<td>no longer<tr><td>list of keys<td class=best>1.02 ms<td class=n>3.83 ms<td class=n>145 ms<td>no longer<tr><td>either key<td class=best>1.28 ms<td class=n>4.38 ms<td class=n>248 ms<td>1.2x longer<tr><td>index range<td class=n>32.7 ms<td class=best>14.1 ms<td class=n>175 ms<td>4.6x longer<tr><td>orders of user<td class=n>24.9 ms<td class=best>3.3 ms<td class=n>189 ms<td>5x longer<tr><td>distinct values<td class=n>27.9 ms<td class=n>148 ms<td class=best>10.7 ms<td>5.6x longer</table></div></details><h2>Finding rows</h2><p class=soft>Bloodrow v0.1.0: 3.7x the speed of SQLite, 97x the speed of DuckDB.</p><div class=scroll><svg viewBox='0 0 980 180' role='group' aria-label='Time taken, shorter is better'><line class='grid' x1='190.0' x2='190.0' y1='0' y2='158'/><text class='tick' text-anchor='middle' x='190.0' y='173'>100 µs</text><line class='grid' x1='318.3' x2='318.3' y1='0' y2='158'/><text class='tick' text-anchor='middle' x='318.3' y='173'>1 ms</text><line class='grid' x1='446.7' x2='446.7' y1='0' y2='158'/><text class='tick' text-anchor='middle' x='446.7' y='173'>10 ms</text><line class='grid' x1='575.0' x2='575.0' y1='0' y2='158'/><text class='tick' text-anchor='middle' x='575.0' y='173'>100 ms</text><line class='grid' x1='703.3' x2='703.3' y1='0' y2='158'/><text class='tick' text-anchor='middle' x='703.3' y='173'>1.00 s</text><line class='grid' x1='831.7' x2='831.7' y1='0' y2='158'/><text class='tick' text-anchor='middle' x='831.7' y='173'>10.00 s</text><line class='grid' x1='960.0' x2='960.0' y1='0' y2='158'/><text class='tick' text-anchor='middle' x='960.0' y='173'>100.00 s</text><g class='row' tabindex='0' role='img' aria-label='point by key
+Bloodrow v0.1.0: 25.2 ms
+SQLite: 150 ms
+DuckDB: 7.45 s' data-tip='point by key
+Bloodrow v0.1.0: 25.2 ms
+SQLite: 150 ms
+DuckDB: 7.45 s'><rect class='hit' x='0' y='0' width='980' height='30' rx='6'/><text x='8' y='19'>point by key</text><line class='link' x1='498.2' x2='815.3' y1='15' y2='15'/><path class='m2 dot' d='M815.3 8l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='592.6' y='10' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='498.2' cy='15' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='point by key latency
+Bloodrow v0.1.0: 70.8 ms
+SQLite: 92.2 ms
+DuckDB: 1.60 s' data-tip='point by key latency
+Bloodrow v0.1.0: 70.8 ms
+SQLite: 92.2 ms
+DuckDB: 1.60 s'><rect class='hit' x='0' y='30' width='980' height='30' rx='6'/><text x='8' y='49'>point by key latency</text><line class='link' x1='555.7' x2='729.4' y1='45' y2='45'/><path class='m2 dot' d='M729.4 38l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='565.5' y='40' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='555.7' cy='45' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='point missing
+Bloodrow v0.1.0: 16.5 ms
+SQLite: 195 ms
+DuckDB: 5.63 s' data-tip='point missing
+Bloodrow v0.1.0: 16.5 ms
+SQLite: 195 ms
+DuckDB: 5.63 s'><rect class='hit' x='0' y='60' width='980' height='30' rx='6'/><text x='8' y='79'>point missing</text><line class='link' x1='474.5' x2='799.6' y1='75' y2='75'/><path class='m2 dot' d='M799.6 68l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='607.1' y='70' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='474.5' cy='75' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='lookup by index
+Bloodrow v0.1.0: 117 ms
+SQLite: 384 ms
+DuckDB: 10.51 s' data-tip='lookup by index
+Bloodrow v0.1.0: 117 ms
+SQLite: 384 ms
+DuckDB: 10.51 s'><rect class='hit' x='0' y='90' width='980' height='30' rx='6'/><text x='8' y='109'>lookup by index</text><line class='link' x1='583.8' x2='834.4' y1='105' y2='105'/><path class='m2 dot' d='M834.4 98l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='645.0' y='100' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='583.8' cy='105' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='range by key
+Bloodrow v0.1.0: 33.1 ms
+SQLite: 77.4 ms
+DuckDB: 1.42 s' data-tip='range by key
+Bloodrow v0.1.0: 33.1 ms
+SQLite: 77.4 ms
+DuckDB: 1.42 s'><rect class='hit' x='0' y='120' width='980' height='30' rx='6'/><text x='8' y='139'>range by key</text><line class='link' x1='513.4' x2='723.0' y1='135' y2='135'/><path class='m2 dot' d='M723.0 128l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='555.7' y='130' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='513.4' cy='135' r='6'/></g></svg></div><details><summary>Numbers</summary><div class=scroll><table><tr><th>Test<th>Bloodrow v0.1.0<th>SQLite<th>DuckDB<th>Bloodrow v0.1.0 with 10x the rows<tr><td>point by key<td class=best>25.2 ms<td class=n>150 ms<td class=n>7.45 s<td>1.2x longer<tr><td>point by key latency<td class=best>70.8 ms<td class=n>92.2 ms<td class=n>1.60 s<td>1.1x longer<tr><td>point missing<td class=best>16.5 ms<td class=n>195 ms<td class=n>5.63 s<td>no longer<tr><td>lookup by index<td class=best>117 ms<td class=n>384 ms<td class=n>10.51 s<td>2.1x longer<tr><td>range by key<td class=best>33.1 ms<td class=n>77.4 ms<td class=n>1.42 s<td>1.2x longer</table></div></details><h2>Writing</h2><p class=soft>Bloodrow v0.1.0: 2.2x the speed of SQLite, 17x the speed of DuckDB.</p><div class=scroll><svg viewBox='0 0 980 360' role='group' aria-label='Time taken, shorter is better'><line class='grid' x1='190.0' x2='190.0' y1='0' y2='338'/><text class='tick' text-anchor='middle' x='190.0' y='353'>100 µs</text><line class='grid' x1='318.3' x2='318.3' y1='0' y2='338'/><text class='tick' text-anchor='middle' x='318.3' y='353'>1 ms</text><line class='grid' x1='446.7' x2='446.7' y1='0' y2='338'/><text class='tick' text-anchor='middle' x='446.7' y='353'>10 ms</text><line class='grid' x1='575.0' x2='575.0' y1='0' y2='338'/><text class='tick' text-anchor='middle' x='575.0' y='353'>100 ms</text><line class='grid' x1='703.3' x2='703.3' y1='0' y2='338'/><text class='tick' text-anchor='middle' x='703.3' y='353'>1.00 s</text><line class='grid' x1='831.7' x2='831.7' y1='0' y2='338'/><text class='tick' text-anchor='middle' x='831.7' y='353'>10.00 s</text><line class='grid' x1='960.0' x2='960.0' y1='0' y2='338'/><text class='tick' text-anchor='middle' x='960.0' y='353'>100.00 s</text><g class='row' tabindex='0' role='img' aria-label='insert commit each
+Bloodrow v0.1.0: 37.4 ms
+SQLite: 48.1 ms
+DuckDB: left out: does not flush the drive&#x27;s cache' data-tip='insert commit each
+Bloodrow v0.1.0: 37.4 ms
+SQLite: 48.1 ms
+DuckDB: left out: does not flush the drive&#x27;s cache'><rect class='hit' x='0' y='0' width='980' height='30' rx='6'/><text x='8' y='19'>insert commit each</text><line class='link' x1='520.2' x2='534.2' y1='15' y2='15'/><rect class='m1 dot' x='529.2' y='10' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='520.2' cy='15' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='insert one tx
+Bloodrow v0.1.0: 23 ms
+SQLite: 107 ms
+DuckDB: 8.42 s' data-tip='insert one tx
+Bloodrow v0.1.0: 23 ms
+SQLite: 107 ms
+DuckDB: 8.42 s'><rect class='hit' x='0' y='30' width='980' height='30' rx='6'/><text x='8' y='49'>insert one tx</text><line class='link' x1='493.0' x2='822.1' y1='45' y2='45'/><path class='m2 dot' d='M822.1 38l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='573.9' y='40' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='493.0' cy='45' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='bulk load
+Bloodrow v0.1.0: 175 ms
+SQLite: 274 ms
+DuckDB: 4.46 s' data-tip='bulk load
+Bloodrow v0.1.0: 175 ms
+SQLite: 274 ms
+DuckDB: 4.46 s'><rect class='hit' x='0' y='60' width='980' height='30' rx='6'/><text x='8' y='79'>bulk load</text><line class='link' x1='606.2' x2='786.7' y1='75' y2='75'/><path class='m2 dot' d='M786.7 68l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='626.3' y='70' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='606.2' cy='75' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='load and close
+Bloodrow v0.1.0: 258 ms
+SQLite: 256 ms
+DuckDB: 4.60 s' data-tip='load and close
+Bloodrow v0.1.0: 258 ms
+SQLite: 256 ms
+DuckDB: 4.60 s'><rect class='hit' x='0' y='90' width='980' height='30' rx='6'/><text x='8' y='109'>load and close</text><line class='link' x1='627.3' x2='788.4' y1='105' y2='105'/><path class='m2 dot' d='M788.4 98l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='622.3' y='100' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='627.8' cy='105' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='insert random order indexed
+Bloodrow v0.1.0: 29 ms
+SQLite: 132 ms
+DuckDB: 8.45 s' data-tip='insert random order indexed
+Bloodrow v0.1.0: 29 ms
+SQLite: 132 ms
+DuckDB: 8.45 s'><rect class='hit' x='0' y='120' width='980' height='30' rx='6'/><text x='8' y='139'>insert random order indexed</text><line class='link' x1='506.1' x2='822.3' y1='135' y2='135'/><path class='m2 dot' d='M822.3 128l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='585.4' y='130' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='506.1' cy='135' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='create index
+Bloodrow v0.1.0: 27.8 ms
+SQLite: 53.8 ms
+DuckDB: 59.9 ms' data-tip='create index
+Bloodrow v0.1.0: 27.8 ms
+SQLite: 53.8 ms
+DuckDB: 59.9 ms'><rect class='hit' x='0' y='150' width='980' height='30' rx='6'/><text x='8' y='169'>create index</text><line class='link' x1='503.6' x2='546.4' y1='165' y2='165'/><path class='m2 dot' d='M546.4 158l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='535.4' y='160' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='503.6' cy='165' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='update by key
+Bloodrow v0.1.0: 31.9 ms
+SQLite: 133 ms
+DuckDB: 7.39 s' data-tip='update by key
+Bloodrow v0.1.0: 31.9 ms
+SQLite: 133 ms
+DuckDB: 7.39 s'><rect class='hit' x='0' y='180' width='980' height='30' rx='6'/><text x='8' y='199'>update by key</text><line class='link' x1='511.4' x2='814.8' y1='195' y2='195'/><path class='m2 dot' d='M814.8 188l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='586.1' y='190' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='511.4' cy='195' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='update scan
+Bloodrow v0.1.0: 8.68 ms
+SQLite: 18.5 ms
+DuckDB: 5.46 ms' data-tip='update scan
+Bloodrow v0.1.0: 8.68 ms
+SQLite: 18.5 ms
+DuckDB: 5.46 ms'><rect class='hit' x='0' y='210' width='980' height='30' rx='6'/><text x='8' y='229'>update scan</text><line class='link' x1='413.0' x2='481.0' y1='225' y2='225'/><path class='m2 dot' d='M413.0 218l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='476.0' y='220' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='438.8' cy='225' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='delete by key
+Bloodrow v0.1.0: 27 ms
+SQLite: 169 ms
+DuckDB: 6.54 s' data-tip='delete by key
+Bloodrow v0.1.0: 27 ms
+SQLite: 169 ms
+DuckDB: 6.54 s'><rect class='hit' x='0' y='240' width='980' height='30' rx='6'/><text x='8' y='259'>delete by key</text><line class='link' x1='502.1' x2='808.0' y1='255' y2='255'/><path class='m2 dot' d='M808.0 248l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='599.4' y='250' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='502.1' cy='255' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='delete range
+Bloodrow v0.1.0: 17.6 ms
+SQLite: 49.6 ms
+DuckDB: 68.7 ms' data-tip='delete range
+Bloodrow v0.1.0: 17.6 ms
+SQLite: 49.6 ms
+DuckDB: 68.7 ms'><rect class='hit' x='0' y='270' width='980' height='30' rx='6'/><text x='8' y='289'>delete range</text><line class='link' x1='478.1' x2='554.1' y1='285' y2='285'/><path class='m2 dot' d='M554.1 278l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='530.9' y='280' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='478.1' cy='285' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='rollback
+Bloodrow v0.1.0: 56.3 ms
+SQLite: 27.9 ms
+DuckDB: 6.39 ms' data-tip='rollback
+Bloodrow v0.1.0: 56.3 ms
+SQLite: 27.9 ms
+DuckDB: 6.39 ms'><rect class='hit' x='0' y='300' width='980' height='30' rx='6'/><text x='8' y='319'>rollback</text><line class='link' x1='421.7' x2='543.0' y1='315' y2='315'/><path class='m2 dot' d='M421.7 308l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='498.8' y='310' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='543.0' cy='315' r='6'/></g></svg></div><details><summary>Numbers</summary><div class=scroll><table><tr><th>Test<th>Bloodrow v0.1.0<th>SQLite<th>DuckDB<th>Bloodrow v0.1.0 with 10x the rows<tr><td>insert commit each<td class=best>37.4 ms<td class=n>48.1 ms<td class=n>–<td>1.1x longer<tr><td>insert one tx<td class=best>23 ms<td class=n>107 ms<td class=n>8.42 s<td>1x longer<tr><td>bulk load<td class=best>175 ms<td class=n>274 ms<td class=n>4.46 s<td>8.6x longer<tr><td>load and close<td class=n>258 ms<td class=best>256 ms<td class=n>4.60 s<td>8.7x longer<tr><td>insert random order indexed<td class=best>29 ms<td class=n>132 ms<td class=n>8.45 s<td>no longer<tr><td>create index<td class=best>27.8 ms<td class=n>53.8 ms<td class=n>59.9 ms<td>6.4x longer<tr><td>update by key<td class=best>31.9 ms<td class=n>133 ms<td class=n>7.39 s<td>no longer<tr><td>update scan<td class=n>8.68 ms<td class=n>18.5 ms<td class=best>5.46 ms<td>4.2x longer<tr><td>delete by key<td class=best>27 ms<td class=n>169 ms<td class=n>6.54 s<td>1.1x longer<tr><td>delete range<td class=best>17.6 ms<td class=n>49.6 ms<td class=n>68.7 ms<td>5.9x longer<tr><td>rollback<td class=n>56.3 ms<td class=n>27.9 ms<td class=best>6.39 ms<td>8.4x longer</table></div></details><h2>A busy app</h2><p class=soft>Bloodrow v0.1.0: 2x the speed of SQLite, 251x the speed of DuckDB.</p><div class=scroll><svg viewBox='0 0 980 90' role='group' aria-label='Time taken, shorter is better'><line class='grid' x1='190.0' x2='190.0' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='190.0' y='83'>100 µs</text><line class='grid' x1='318.3' x2='318.3' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='318.3' y='83'>1 ms</text><line class='grid' x1='446.7' x2='446.7' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='446.7' y='83'>10 ms</text><line class='grid' x1='575.0' x2='575.0' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='575.0' y='83'>100 ms</text><line class='grid' x1='703.3' x2='703.3' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='703.3' y='83'>1.00 s</text><line class='grid' x1='831.7' x2='831.7' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='831.7' y='83'>10.00 s</text><line class='grid' x1='960.0' x2='960.0' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='960.0' y='83'>100.00 s</text><g class='row' tabindex='0' role='img' aria-label='mixed 90 read 10 write
+Bloodrow v0.1.0: 30 ms
+SQLite: 193 ms
+DuckDB: 7.53 s' data-tip='mixed 90 read 10 write
+Bloodrow v0.1.0: 30 ms
+SQLite: 193 ms
+DuckDB: 7.53 s'><rect class='hit' x='0' y='0' width='980' height='30' rx='6'/><text x='8' y='19'>mixed 90 read 10 write</text><line class='link' x1='507.9' x2='815.8' y1='15' y2='15'/><path class='m2 dot' d='M815.8 8l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='606.6' y='10' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='507.9' cy='15' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='shop orders
+Bloodrow v0.1.0: 57.9 ms
+SQLite: 34.4 ms
+DuckDB: left out: does not flush the drive&#x27;s cache' data-tip='shop orders
+Bloodrow v0.1.0: 57.9 ms
+SQLite: 34.4 ms
+DuckDB: left out: does not flush the drive&#x27;s cache'><rect class='hit' x='0' y='30' width='980' height='30' rx='6'/><text x='8' y='49'>shop orders</text><line class='link' x1='515.5' x2='544.5' y1='45' y2='45'/><rect class='m1 dot' x='510.5' y='40' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='544.5' cy='45' r='6'/></g></svg></div><details><summary>Numbers</summary><div class=scroll><table><tr><th>Test<th>Bloodrow v0.1.0<th>SQLite<th>DuckDB<th>Bloodrow v0.1.0 with 10x the rows<tr><td>mixed 90 read 10 write<td class=best>30 ms<td class=n>193 ms<td class=n>7.53 s<td>1.4x longer<tr><td>shop orders<td class=n>57.9 ms<td class=best>34.4 ms<td class=n>–<td>2.5x longer</table></div></details><h2>Analysis</h2><p class=soft>Bloodrow v0.1.0: 1.8x the speed of SQLite, 0.48x the speed of DuckDB.</p><div class=scroll><svg viewBox='0 0 980 420' role='group' aria-label='Time taken, shorter is better'><line class='grid' x1='190.0' x2='190.0' y1='0' y2='398'/><text class='tick' text-anchor='middle' x='190.0' y='413'>100 µs</text><line class='grid' x1='318.3' x2='318.3' y1='0' y2='398'/><text class='tick' text-anchor='middle' x='318.3' y='413'>1 ms</text><line class='grid' x1='446.7' x2='446.7' y1='0' y2='398'/><text class='tick' text-anchor='middle' x='446.7' y='413'>10 ms</text><line class='grid' x1='575.0' x2='575.0' y1='0' y2='398'/><text class='tick' text-anchor='middle' x='575.0' y='413'>100 ms</text><line class='grid' x1='703.3' x2='703.3' y1='0' y2='398'/><text class='tick' text-anchor='middle' x='703.3' y='413'>1.00 s</text><line class='grid' x1='831.7' x2='831.7' y1='0' y2='398'/><text class='tick' text-anchor='middle' x='831.7' y='413'>10.00 s</text><line class='grid' x1='960.0' x2='960.0' y1='0' y2='398'/><text class='tick' text-anchor='middle' x='960.0' y='413'>100.00 s</text><g class='row' tabindex='0' role='img' aria-label='scan filter
+Bloodrow v0.1.0: 43.6 ms
+SQLite: 88.8 ms
+DuckDB: 22.5 ms' data-tip='scan filter
+Bloodrow v0.1.0: 43.6 ms
+SQLite: 88.8 ms
+DuckDB: 22.5 ms'><rect class='hit' x='0' y='0' width='980' height='30' rx='6'/><text x='8' y='19'>scan filter</text><line class='link' x1='491.8' x2='568.4' y1='15' y2='15'/><path class='m2 dot' d='M491.8 8l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='563.4' y='10' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='528.7' cy='15' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='scan like
+Bloodrow v0.1.0: 97.4 ms
+SQLite: 95.9 ms
+DuckDB: 22 ms' data-tip='scan like
+Bloodrow v0.1.0: 97.4 ms
+SQLite: 95.9 ms
+DuckDB: 22 ms'><rect class='hit' x='0' y='30' width='980' height='30' rx='6'/><text x='8' y='49'>scan like</text><line class='link' x1='490.6' x2='573.5' y1='45' y2='45'/><path class='m2 dot' d='M490.6 38l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='567.7' y='40' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='573.5' cy='45' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='sum avg min max
+Bloodrow v0.1.0: 39.4 ms
+SQLite: 170 ms
+DuckDB: 20.8 ms' data-tip='sum avg min max
+Bloodrow v0.1.0: 39.4 ms
+SQLite: 170 ms
+DuckDB: 20.8 ms'><rect class='hit' x='0' y='60' width='980' height='30' rx='6'/><text x='8' y='79'>sum avg min max</text><line class='link' x1='487.4' x2='604.4' y1='75' y2='75'/><path class='m2 dot' d='M487.4 68l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='599.4' y='70' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='523.0' cy='75' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='group few
+Bloodrow v0.1.0: 55.7 ms
+SQLite: 430 ms
+DuckDB: 28.9 ms' data-tip='group few
+Bloodrow v0.1.0: 55.7 ms
+SQLite: 430 ms
+DuckDB: 28.9 ms'><rect class='hit' x='0' y='90' width='980' height='30' rx='6'/><text x='8' y='109'>group few</text><line class='link' x1='505.8' x2='656.3' y1='105' y2='105'/><path class='m2 dot' d='M505.8 98l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='651.3' y='100' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='542.4' cy='105' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='group many
+Bloodrow v0.1.0: 25.9 ms
+SQLite: 121 ms
+DuckDB: 13.1 ms' data-tip='group many
+Bloodrow v0.1.0: 25.9 ms
+SQLite: 121 ms
+DuckDB: 13.1 ms'><rect class='hit' x='0' y='120' width='980' height='30' rx='6'/><text x='8' y='139'>group many</text><line class='link' x1='461.5' x2='585.4' y1='135' y2='135'/><path class='m2 dot' d='M461.5 128l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='580.4' y='130' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='499.8' cy='135' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='sort all
+Bloodrow v0.1.0: 121 ms
+SQLite: 142 ms
+DuckDB: 50 ms' data-tip='sort all
+Bloodrow v0.1.0: 121 ms
+SQLite: 142 ms
+DuckDB: 50 ms'><rect class='hit' x='0' y='150' width='980' height='30' rx='6'/><text x='8' y='169'>sort all</text><line class='link' x1='536.3' x2='594.4' y1='165' y2='165'/><path class='m2 dot' d='M536.3 158l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='589.4' y='160' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='585.4' cy='165' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='top 10
+Bloodrow v0.1.0: 37.4 ms
+SQLite: 99.1 ms
+DuckDB: 24.5 ms' data-tip='top 10
+Bloodrow v0.1.0: 37.4 ms
+SQLite: 99.1 ms
+DuckDB: 24.5 ms'><rect class='hit' x='0' y='180' width='980' height='30' rx='6'/><text x='8' y='199'>top 10</text><line class='link' x1='496.7' x2='574.5' y1='195' y2='195'/><path class='m2 dot' d='M496.7 188l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='569.5' y='190' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='520.1' cy='195' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='join filter
+Bloodrow v0.1.0: 30.4 ms
+SQLite: 36.8 ms
+DuckDB: 11 ms' data-tip='join filter
+Bloodrow v0.1.0: 30.4 ms
+SQLite: 36.8 ms
+DuckDB: 11 ms'><rect class='hit' x='0' y='210' width='980' height='30' rx='6'/><text x='8' y='229'>join filter</text><line class='link' x1='452.0' x2='519.3' y1='225' y2='225'/><path class='m2 dot' d='M452.0 218l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='514.3' y='220' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='508.7' cy='225' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='join group
+Bloodrow v0.1.0: 38.7 ms
+SQLite: 79.9 ms
+DuckDB: 7.98 ms' data-tip='join group
+Bloodrow v0.1.0: 38.7 ms
+SQLite: 79.9 ms
+DuckDB: 7.98 ms'><rect class='hit' x='0' y='240' width='980' height='30' rx='6'/><text x='8' y='259'>join group</text><line class='link' x1='434.1' x2='562.5' y1='255' y2='255'/><path class='m2 dot' d='M434.1 248l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='557.5' y='250' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='522.1' cy='255' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='join no index
+Bloodrow v0.1.0: 6.46 ms
+SQLite: 3.76 ms
+DuckDB: 5.32 ms' data-tip='join no index
+Bloodrow v0.1.0: 6.46 ms
+SQLite: 3.76 ms
+DuckDB: 5.32 ms'><rect class='hit' x='0' y='270' width='980' height='30' rx='6'/><text x='8' y='289'>join no index</text><line class='link' x1='392.2' x2='422.3' y1='285' y2='285'/><path class='m2 dot' d='M411.5 278l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='387.2' y='280' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='422.3' cy='285' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='group having
+Bloodrow v0.1.0: 16.2 ms
+SQLite: 7.35 ms
+DuckDB: 6.03 ms' data-tip='group having
+Bloodrow v0.1.0: 16.2 ms
+SQLite: 7.35 ms
+DuckDB: 6.03 ms'><rect class='hit' x='0' y='300' width='980' height='30' rx='6'/><text x='8' y='319'>group having</text><line class='link' x1='418.5' x2='473.4' y1='315' y2='315'/><path class='m2 dot' d='M418.5 308l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='424.5' y='310' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='473.4' cy='315' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='group text
+Bloodrow v0.1.0: 22 ms
+SQLite: 46.3 ms
+DuckDB: 7.97 ms' data-tip='group text
+Bloodrow v0.1.0: 22 ms
+SQLite: 46.3 ms
+DuckDB: 7.97 ms'><rect class='hit' x='0' y='330' width='980' height='30' rx='6'/><text x='8' y='349'>group text</text><line class='link' x1='434.1' x2='532.1' y1='345' y2='345'/><path class='m2 dot' d='M434.1 338l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='527.1' y='340' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='490.7' cy='345' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='full export
+Bloodrow v0.1.0: 57.6 ms
+SQLite: 94.9 ms
+DuckDB: 114 ms' data-tip='full export
+Bloodrow v0.1.0: 57.6 ms
+SQLite: 94.9 ms
+DuckDB: 114 ms'><rect class='hit' x='0' y='360' width='980' height='30' rx='6'/><text x='8' y='379'>full export</text><line class='link' x1='544.3' x2='582.3' y1='375' y2='375'/><path class='m2 dot' d='M582.3 368l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='567.1' y='370' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='544.3' cy='375' r='6'/></g></svg></div><details><summary>Numbers</summary><div class=scroll><table><tr><th>Test<th>Bloodrow v0.1.0<th>SQLite<th>DuckDB<th>Bloodrow v0.1.0 with 10x the rows<tr><td>scan filter<td class=n>43.6 ms<td class=n>88.8 ms<td class=best>22.5 ms<td>6.7x longer<tr><td>scan like<td class=n>97.4 ms<td class=n>95.9 ms<td class=best>22 ms<td>9.7x longer<tr><td>sum avg min max<td class=n>39.4 ms<td class=n>170 ms<td class=best>20.8 ms<td>8.1x longer<tr><td>group few<td class=n>55.7 ms<td class=n>430 ms<td class=best>28.9 ms<td>8x longer<tr><td>group many<td class=n>25.9 ms<td class=n>121 ms<td class=best>13.1 ms<td>11x longer<tr><td>sort all<td class=n>121 ms<td class=n>142 ms<td class=best>50 ms<td>16x longer<tr><td>top 10<td class=n>37.4 ms<td class=n>99.1 ms<td class=best>24.5 ms<td>7.9x longer<tr><td>join filter<td class=n>30.4 ms<td class=n>36.8 ms<td class=best>11 ms<td>11x longer<tr><td>join group<td class=n>38.7 ms<td class=n>79.9 ms<td class=best>7.98 ms<td>14x longer<tr><td>join no index<td class=n>6.46 ms<td class=best>3.76 ms<td class=n>5.32 ms<td>6.6x longer<tr><td>group having<td class=n>16.2 ms<td class=n>7.35 ms<td class=best>6.03 ms<td>10x longer<tr><td>group text<td class=n>22 ms<td class=n>46.3 ms<td class=best>7.97 ms<td>3.7x longer<tr><td>full export<td class=best>57.6 ms<td class=n>94.9 ms<td class=n>114 ms<td>9.2x longer</table></div></details><h2>Opening a database</h2><p class=soft>Bloodrow v0.1.0: 0.069x the speed of SQLite, 1.2x the speed of DuckDB.</p><div class=scroll><svg viewBox='0 0 980 90' role='group' aria-label='Time taken, shorter is better'><line class='grid' x1='190.0' x2='190.0' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='190.0' y='83'>100 µs</text><line class='grid' x1='318.3' x2='318.3' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='318.3' y='83'>1 ms</text><line class='grid' x1='446.7' x2='446.7' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='446.7' y='83'>10 ms</text><line class='grid' x1='575.0' x2='575.0' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='575.0' y='83'>100 ms</text><line class='grid' x1='703.3' x2='703.3' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='703.3' y='83'>1.00 s</text><line class='grid' x1='831.7' x2='831.7' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='831.7' y='83'>10.00 s</text><line class='grid' x1='960.0' x2='960.0' y1='0' y2='68'/><text class='tick' text-anchor='middle' x='960.0' y='83'>100.00 s</text><g class='row' tabindex='0' role='img' aria-label='reopen
+Bloodrow v0.1.0: 30.6 ms
+SQLite: 2.5 ms
+DuckDB: 40.2 ms' data-tip='reopen
+Bloodrow v0.1.0: 30.6 ms
+SQLite: 2.5 ms
+DuckDB: 40.2 ms'><rect class='hit' x='0' y='0' width='980' height='30' rx='6'/><text x='8' y='19'>reopen</text><line class='link' x1='369.3' x2='524.1' y1='15' y2='15'/><path class='m2 dot' d='M524.1 8l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='364.3' y='10' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='509.0' cy='15' r='6'/></g><g class='row' tabindex='0' role='img' aria-label='reopen indexed
+Bloodrow v0.1.0: 41.3 ms
+SQLite: 2.42 ms
+DuckDB: 48.2 ms' data-tip='reopen indexed
+Bloodrow v0.1.0: 41.3 ms
+SQLite: 2.42 ms
+DuckDB: 48.2 ms'><rect class='hit' x='0' y='30' width='980' height='30' rx='6'/><text x='8' y='49'>reopen indexed</text><line class='link' x1='367.6' x2='534.4' y1='45' y2='45'/><path class='m2 dot' d='M534.4 38l7 7l-7 7l-7 -7z'/><rect class='m1 dot' x='362.6' y='40' width='10' height='10' rx='1.5'/><circle class='m0 dot' cx='525.8' cy='45' r='6'/></g></svg></div><details><summary>Numbers</summary><div class=scroll><table><tr><th>Test<th>Bloodrow v0.1.0<th>SQLite<th>DuckDB<th>Bloodrow v0.1.0 with 10x the rows<tr><td>reopen<td class=n>30.6 ms<td class=best>2.5 ms<td class=n>40.2 ms<td>7.1x longer<tr><td>reopen indexed<td class=n>41.3 ms<td class=best>2.42 ms<td class=n>48.2 ms<td>8x longer</table></div></details><p class=soft>DuckDB is left out of insert commit each and shop orders on every machine: on macOS it does not make the drive write its cache, so its commits would look falsely quick.</p><div id=tip hidden></div><script>
+const tip = document.getElementById("tip");
+for (const row of document.querySelectorAll(".row")) {
+  const show = (x, y) => { tip.textContent = row.dataset.tip; tip.hidden = false;
+    tip.style.left = Math.max(8, Math.min(x + 14, innerWidth - tip.offsetWidth - 8)) + "px"; tip.style.top = Math.max(8, Math.min(y + 14, innerHeight - tip.offsetHeight - 8)) + "px"; };
+  row.addEventListener("pointermove", e => show(e.clientX, e.clientY));
+  row.addEventListener("pointerleave", () => tip.hidden = true);
+  row.addEventListener("focus", () => { const b = row.getBoundingClientRect(); show(b.left + 200, b.bottom - 14); });
+  row.addEventListener("blur", () => tip.hidden = true);
+}
+</script></html>

@@ -1,0 +1,6 @@
+bench/sqlite_ref
+bench/duckdb_ref
+__pycache__/
+.toolchain/
+/bloodrow
+datasets/data/

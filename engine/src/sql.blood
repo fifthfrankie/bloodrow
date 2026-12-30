@@ -1,0 +1,845 @@
+namespace bloodrow
+
+@derive(Copy, Eq)
+pub enum Op { Or, And, Eq, Ne, Lt, Le, Gt, Ge, Like, Add, Sub, Mul, Div, Mod }
+
+@derive(Copy, Eq)
+pub enum AggFn { Count, Sum, Avg, Min, Max }
+
+/// In: the value, then the list. Among: the same, with the list worked out and sorted. Case: each condition and its result in turn, then what ELSE gives.
+@derive(std.Eq)
+pub enum Func { In, Among, Case, Round, Substr }
+
+/// What a subquery stands for: its first value, the list after IN, or whether it has any rows.
+@derive(Copy, Eq)
+pub enum Want { One, List, Any }
+
+@derive(std.Eq)
+pub enum Win { RowNumber, Rank, DenseRank, Lag, Lead, Agg { f: AggFn } }
+
+pub enum Expr {
+    Lit { v: Value }
+    Name { table: str, name: str }
+    /// A bound column of the table `side`, counting from FROM. Once a join is planned, side 1 is the table
+    /// being added, and side 0 the row so far.
+    Col { side: u64, i: u64 }
+    Not { e: Expr }
+    Neg { e: Expr }
+    IsNull { e: Expr, negated: bool }
+    Bin { op: Op, a: Expr, b: Expr }
+    Call { f: Func, args: Vec<Expr> }
+    /// COUNT(*) counts a literal 1.
+    Agg { f: AggFn, arg: Expr, distinct: bool }
+    /// A bound aggregate: a slot in the group's results.
+    AggRef { i: u64 }
+    /// `at` counts through the statement's subqueries.
+    Sub { at: u64, want: Want }
+    /// One window function, in a list because it is big and would make every expression bigger, and so slower.
+    Window { w: Vec<Over> }
+}
+
+/// A window function: what it works out, PARTITION BY and ORDER BY.
+pub struct Over { f: Win, args: Vec<Expr>, by: Vec<Expr>, order: Vec<OrderBy> }
+
+/// A subquery's column is `mixed` when it holds both text and numbers. A table's never is.
+pub struct ColDef { name: str, ty: Type, mixed: bool = false }
+pub struct ForeignKey { col: u64, to_table: str, to_col: str }
+pub struct Set { col: str, e: Expr }
+/// Where rows come from: a table, or a subquery by its number. `name` is its alias, or its own name.
+pub struct From { table: str, name: str, sub: Option<u64> }
+/// A LEFT join is `outer`: rows without a match stay, with NULLs beside them.
+pub struct Join { with: From, on: Expr, outer: bool }
+pub struct OrderBy { e: Expr, desc: bool }
+
+pub struct Select {
+    /// Empty means `*` on its own, for speed. Beside other items, `*` is a column called *.
+    items: Vec<Expr>
+    /// The name AS gives each item, or empty.
+    names: Vec<str>
+    distinct: bool
+    from: From
+    joins: Vec<Join>
+    filter: Option<Expr>
+    group: Vec<Expr>
+    having: Option<Expr>
+    order: Vec<OrderBy>
+    limit: Option<i64>
+    offset: i64
+    /// Whether it, or a query inside it, uses a window function.
+    windows: bool
+}
+
+@derive(Copy, Eq)
+pub enum SetOp { Union, All, Except, Intersect }
+
+/// A query inside a statement. UNION and the like join up the results of earlier ones.
+pub enum Body { One { s: Select }, Merge { parts: Vec<u64>, ops: Vec<SetOp> } }
+/// `names` renames its columns, unless empty.
+pub struct Sub { q: Body, names: Vec<str> }
+
+/// A statement and its subqueries, each after the ones it reads, so running them in order needs no recursion.
+pub struct Parsed { stmt: Stmt, subs: Vec<Sub> }
+
+pub enum Stmt {
+    CreateTable {
+        name: str,
+        cols: Vec<ColDef>,
+        pk: Option<u64>,
+        not_null: Vec<bool>,
+        uniques: Vec<u64>,
+        defaults: Vec<Option<Expr>>,
+        checks: Vec<str>,
+        fks: Vec<ForeignKey>,
+        if_new: bool,
+    }
+    DropTable { name: str, if_there: bool }
+    CreateIndex { name: str, table: str, col: str, unique: bool }
+    Insert { table: str, cols: Vec<str>, rows: Vec<Vec<Expr>> }
+    Select { s: Select }
+    Update { table: str, sets: Vec<Set>, filter: Option<Expr> }
+    Delete { table: str, filter: Option<Expr> }
+    /// Rows: name, row count.
+    ShowTables
+    /// Rows: name, type, 1 if the primary key, 1 if indexed.
+    ShowColumns { table: str }
+    /// Rows: table, kind, column, detail.
+    ShowConstraints { table: Option<str> }
+    /// Rows: table, name, column, 1 if unique.
+    ShowIndexes { table: Option<str> }
+    /// Rows: table, column, rows, distinct values, nulls.
+    ShowStatistics { table: Option<str> }
+    Begin
+    Commit
+    Rollback
+}
+
+@derive(Copy, Eq)
+enum Kind { Word, Number, Text, Symbol, End }
+
+/// Text tokens hold the unescaped string; the rest hold the source text. `from` and `to` mark the source bytes.
+struct Token { kind: Kind, text: str, from: u64, to: u64 }
+
+/// `depth` is how nested the parser is now; `nodes` counts operators in the whole expression.
+/// `withs` are the names WITH has given so far, and their subqueries. `floor` is the depth the current query
+/// starts at: each of its expressions gets its own count of operators.
+struct Parser { toks: Vec<Token>, at: u64, depth: u64, nodes: u64, subs: Vec<Sub>, withs: Vec<(str, u64)>, overs: u64, floor: u64, src: str }
+
+const MAX_DEPTH: u64 = 200
+const MAX_NODES: u64 = 2000
+
+pub fn err(msg: str) -> SqlError { SqlError { msg: msg.clone() } }
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Names and keywords ignore ASCII case.
+pub fn same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let x: [u8] = a
+    let y: [u8] = b
+    for i in 0..x.len() {
+        if lower(x[i]) != lower(y[i]) { return false }
+    }
+    true
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_word(c: u8) -> bool { is_digit(c) || c == '_' || (lower(c) >= 'a' && lower(c) <= 'z') }
+
+fn lex(s: str) -> Vec<Token> fails { SqlError } {
+    let b: [u8] = s
+    let n = b.len()
+    let out: Vec<Token> = Vec.with_capacity(32)
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        let from = i
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+        } else if is_digit(c) || (c == '.' && i + 1 < n && is_digit(b[i + 1])) {
+            while i < n && (is_word(b[i]) || b[i] == '.' || ((b[i] == '-' || b[i] == '+') && lower(b[i - 1]) == 'e')) { i += 1 }
+            out.push(Token { kind: .Number, text: s[from..i].clone(), from, to: i })
+        } else if is_word(c) {
+            while i < n && is_word(b[i]) { i += 1 }
+            out.push(Token { kind: .Word, text: s[from..i].clone(), from, to: i })
+        } else if c == '\'' {
+            i += 1
+            let text: str = ""
+            let start = i
+            while true {
+                if i >= n { fail err("unclosed string") }
+                if b[i] == '\'' {
+                    text.push(s[start..i])
+                    if i + 1 < n && b[i + 1] == '\'' {
+                        text.push("'")
+                        i += 2
+                        start = i
+                    } else {
+                        i += 1
+                        break
+                    }
+                } else {
+                    i += 1
+                }
+            }
+            out.push(Token { kind: .Text, text, from, to: i })
+        } else {
+            let two = i + 1 < n && ((c == '<' && (b[i + 1] == '=' || b[i + 1] == '>')) || ((c == '>' || c == '!') && b[i + 1] == '='))
+            if c > 127 { fail err("unexpected character") }
+            i += if two { 2 } else { 1 }
+            out.push(Token { kind: .Symbol, text: s[from..i].clone(), from, to: i })
+        }
+    }
+    out.push(Token { kind: .End, text: "end of statement", from: n, to: n })
+    out
+}
+
+fn Parser.peek_is(p: Parser, kind: Kind, text: str) -> bool {
+    let t = p.toks[p.at]
+    t.kind == kind && same(t.text, text)
+}
+
+/// Takes the keyword or symbol if it is next.
+fn Parser.take(mut p: Parser, kind: Kind, text: str) -> bool {
+    if !p.peek_is(kind, text) { return false }
+    p.at += 1
+    true
+}
+
+fn Parser.word(mut p: Parser, text: str) -> bool { p.take(.Word, text) }
+fn Parser.sym(mut p: Parser, text: str) -> bool { p.take(.Symbol, text) }
+
+/// Words that end a table or an item, so cannot be an alias without AS.
+const RESERVED: [str; 22] = ["FROM", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ON", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION",
+    "EXCEPT", "INTERSECT", "SET", "VALUES", "AND", "OR", "NOT"]
+
+/// The name after a table or an item, with or without AS, or empty.
+fn Parser.alias(mut p: Parser) -> str fails { SqlError } {
+    if p.word("AS") { return p.name()? }
+    if p.toks[p.at].kind != .Word { return "" }
+    for w in RESERVED { if p.peek_is(.Word, w) { return "" } }
+    p.name()?
+}
+
+/// A whole number of rows, for LIMIT and OFFSET.
+fn Parser.rows(mut p: Parser, what: str) -> i64 fails { SqlError } {
+    let v: Option<i64> = try std.num.parse_i64(p.toks[p.at].text)
+    p.at += if p.toks[p.at].kind == .End { 0 } else { 1 }
+    if v is .Some(k) && k >= 0 { k } else { fail err("$what needs a whole number") }
+}
+
+fn Parser.want(mut p: Parser, kind: Kind, text: str) fails { SqlError } {
+    if !p.take(kind, text) {
+        let near = p.toks[p.at].text.clone()
+        fail err("expected $text near '$near'")
+    }
+}
+
+fn Parser.name(mut p: Parser) -> str fails { SqlError } {
+    let text = p.toks[p.at].text.clone()
+    if p.toks[p.at].kind != .Word { fail err("expected a name near '$text'") }
+    p.at += 1
+    text
+}
+
+fn number(text: str) -> Value fails { SqlError } {
+    let i: Option<i64> = try std.num.parse_i64(text)
+    if i is .Some(v) { return .Int(v) }
+    let r: Option<f64> = try std.num.parse_f64(text)
+    if r is .Some(v) && v.is_finite() { return .Real(v) }
+    fail err("bad number '$text'")
+}
+
+fn Parser.primary(mut p: Parser) -> Expr fails { SqlError } {
+    if p.sym("(") {
+        if p.asks() { return .Sub { at: p.sub([])?, want: .One } }
+        let e = p.expr()?
+        p.want(.Symbol, ")")?
+        return e
+    }
+    let kind = p.toks[p.at].kind
+    let text = p.toks[p.at].text.clone()
+    p.at += if kind == .End { 0 } else { 1 }
+    if kind == .Number { return .Lit(number(text)?) }
+    if kind == .Text { return .Lit(.Text(move text)) }
+    if kind != .Word { fail err("unexpected '$text'") }
+    if same(text, "NULL") { return .Lit(.Null) }
+    if same(text, "CASE") { return p.case()? }
+    if p.sym("(") {
+        if same(text, "EXISTS") { return .Sub { at: p.sub([])?, want: .Any } }
+        let win: Option<Win> = if same(text, "ROW_NUMBER") { .Some(.RowNumber) } else if same(text, "RANK") { .Some(.Rank) }
+            else if same(text, "DENSE_RANK") { .Some(.DenseRank) } else if same(text, "LAG") { .Some(.Lag) }
+            else if same(text, "LEAD") { .Some(.Lead) } else { .None }
+        if move win is .Some(f) {
+            let args: Vec<Expr> = []
+            if !p.sym(")") { p.list(mut args)? }
+            let shifts = f == .Lag || f == .Lead
+            if shifts && (args.is_empty() || args.len() > 3) || !shifts && !args.is_empty() { fail err("wrong number of values for $text") }
+            p.want(.Word, "OVER")?
+            return p.over(move f, move args)?
+        }
+        let round = same(text, "ROUND")
+        if round || same(text, "SUBSTR") || same(text, "SUBSTRING") {
+            let args: Vec<Expr> = []
+            p.list(mut args)?
+            if round && args.len() > 2 || !round && (args.len() < 2 || args.len() > 3) { fail err("wrong number of values for $text") }
+            return .Call { f: if round { .Round } else { .Substr }, args }
+        }
+        let f: AggFn = if same(text, "COUNT") { .Count }
+            else if same(text, "SUM") { .Sum }
+            else if same(text, "AVG") { .Avg }
+            else if same(text, "MIN") { .Min }
+            else if same(text, "MAX") { .Max }
+            else { fail err("unknown function '$text'") }
+        if f == .Count && p.sym("*") {
+            p.want(.Symbol, ")")?
+            if p.word("OVER") { return p.over(.Agg(f), [.Lit(.Int(1))])? }
+            return .Agg { f, arg: .Lit(.Int(1)), distinct: false }
+        }
+        let distinct = p.word("DISTINCT")
+        let arg = p.expr()?
+        p.want(.Symbol, ")")?
+        if p.word("OVER") {
+            if distinct { fail err("DISTINCT cannot be used with OVER") }
+            return p.over(.Agg(f), [move arg])?
+        }
+        return .Agg { f, arg, distinct }
+    }
+    if p.sym(".") {
+        let name = if p.sym("*") { "*" } else { p.name()? }
+        return .Name { table: move text, name }
+    }
+    .Name { table: "", name: move text }
+}
+
+/// Expressions up to the closing bracket.
+fn Parser.list(mut p: Parser, mut list: Vec<Expr>) fails { SqlError } {
+    while true {
+        list.push(p.expr()?)
+        if !p.sym(",") { break }
+    }
+    p.want(.Symbol, ")")?
+}
+
+/// After OVER.
+fn Parser.over(mut p: Parser, move f: Win, move args: Vec<Expr>) -> Expr fails { SqlError } {
+    p.want(.Symbol, "(")?
+    p.overs += 1
+    let by: Vec<Expr> = []
+    if p.word("PARTITION") {
+        p.want(.Word, "BY")?
+        while true {
+            by.push(p.expr()?)
+            if !p.sym(",") { break }
+        }
+    }
+    let order = p.order_by()?
+    p.want(.Symbol, ")")?
+    .Window([Over { f, args, by, order }])
+}
+
+/// Whether a query starts here.
+fn Parser.asks(p: Parser) -> bool { p.peek_is(.Word, "SELECT") || p.peek_is(.Word, "WITH") }
+
+/// A query up to its closing bracket.
+fn Parser.sub(mut p: Parser, move names: Vec<str>) -> u64 fails { SqlError } {
+    p.enter()?
+    let nodes = p.nodes
+    let floor = p.floor
+    p.floor = p.depth
+    let s = p.query()?
+    p.nodes = nodes
+    p.floor = floor
+    p.depth -= 1
+    p.want(.Symbol, ")")?
+    p.keep(.One(move s), move names)
+}
+
+fn Parser.keep(mut p: Parser, move q: Body, move names: Vec<str>) -> u64 {
+    p.subs.push(Sub { q, names })
+    p.subs.len() - 1
+}
+
+/// After CASE. The form CASE x WHEN 1 becomes CASE WHEN x = 1.
+fn Parser.case(mut p: Parser) -> Expr fails { SqlError } {
+    let of: Option<Expr> = if p.peek_is(.Word, "WHEN") { .None } else { .Some(p.expr()?) }
+    let args: Vec<Expr> = []
+    p.want(.Word, "WHEN")?
+    while true {
+        let when = p.expr()?
+        if of is .Some(x) {
+            p.nodes += size(x)
+            p.count()?
+            args.push(.Bin { op: .Eq, a: x.clone(), b: move when })
+        } else { args.push(move when) }
+        p.want(.Word, "THEN")?
+        args.push(p.expr()?)
+        if !p.word("WHEN") { break }
+    }
+    args.push(if p.word("ELSE") { p.expr()? } else { .Lit(.Null) })
+    p.want(.Word, "END")?
+    .Call { f: .Case, args }
+}
+
+fn Parser.unary(mut p: Parser) -> Expr fails { SqlError } {
+    if p.sym("-") {
+        if p.toks[p.at].kind == .Number {
+            // Read with its sign, so the smallest integer fits.
+            let text = p.toks[p.at].text.clone()
+            p.at += 1
+            return .Lit(number("-$text")?)
+        }
+        p.enter()?
+        let e = p.unary()?
+        p.depth -= 1
+        return .Neg(move e)
+    }
+    p.primary()?
+}
+
+/// Binary operators by how tightly they bind, loosest first. NOT sits between AND and equality.
+fn Parser.binary(mut p: Parser, level: u64) -> Expr fails { SqlError } {
+    if level == 6 { return p.unary()? }
+    if level == 2 && p.word("NOT") {
+        p.enter()?
+        let e = p.binary(2)?
+        p.depth -= 1
+        return .Not(move e)
+    }
+    let a = p.binary(level + 1)?
+    while true {
+        if level == 2 && p.word("IS") {
+            let negated = p.word("NOT")
+            p.want(.Word, "NULL")?
+            a = .IsNull { e: move a, negated }
+            p.count()?
+            continue
+        }
+        if level == 2 {
+            let next = p.toks[std.num.min(p.at + 1, p.toks.len() - 1)].text.clone()
+            let not = p.peek_is(.Word, "NOT") && (same(next, "IN") || same(next, "BETWEEN") || same(next, "LIKE"))
+            if not { p.at += 1 }
+            let found: Option<Expr> = .None
+            if p.word("IN") {
+                p.want(.Symbol, "(")?
+                let args: Vec<Expr> = [a.clone()]
+                if p.asks() { args.push(.Sub { at: p.sub([])?, want: .List }) } else { p.list(mut args)? }
+                found = .Some(.Call { f: .In, args })
+            } else if p.word("BETWEEN") {
+                let lo = p.binary(3)?
+                p.want(.Word, "AND")?
+                let hi = p.binary(3)?
+                // The left side is copied, so a chain of these would double in size each time.
+                p.nodes += size(a)
+                found = .Some(.Bin { op: .And, a: .Bin { op: .Ge, a: a.clone(), b: move lo }, b: .Bin { op: .Le, a: a.clone(), b: move hi } })
+                p.count()?
+            } else if not {
+                p.want(.Word, "LIKE")?
+                found = .Some(.Bin { op: .Like, a: a.clone(), b: p.binary(3)? })
+            }
+            if move found is .Some(e) {
+                a = if not { .Not(move e) } else { move e }
+                p.count()?
+                continue
+            }
+        }
+        let op: Option<Op> = match level {
+            0 => if p.word("OR") { .Some(.Or) } else { .None },
+            1 => if p.word("AND") { .Some(.And) } else { .None },
+            2 => if p.sym("=") { .Some(.Eq) } else if p.sym("<>") || p.sym("!=") { .Some(.Ne) }
+                else if p.word("LIKE") { .Some(.Like) } else { .None },
+            3 => if p.sym("<=") { .Some(.Le) } else if p.sym(">=") { .Some(.Ge) }
+                else if p.sym("<") { .Some(.Lt) } else if p.sym(">") { .Some(.Gt) } else { .None },
+            4 => if p.sym("+") { .Some(.Add) } else if p.sym("-") { .Some(.Sub) } else { .None },
+            _ => if p.sym("*") { .Some(.Mul) } else if p.sym("/") { .Some(.Div) } else if p.sym("%") { .Some(.Mod) } else { .None },
+        }
+        let .Some(o) = op else { return a }
+        let b = p.binary(level + 1)?
+        a = .Bin { op: o, a: move a, b: move b }
+        p.count()?
+    }
+    a
+}
+
+/// Expressions are walked recursively, so hostile nesting must not exhaust the stack.
+fn Parser.enter(mut p: Parser) fails { SqlError } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail err("expression is nested too deeply") }
+}
+
+/// Chains such as a AND b AND c nest to the left, so the operator count bounds the tree's depth.
+fn size(e: Expr) -> u64 {
+    match e {
+        .Bin { a, b, .. } => 1 + size(a) + size(b),
+        .Not(x) => 1 + size(x),
+        .Neg(x) => 1 + size(x),
+        .IsNull { e: x, .. } => 1 + size(x),
+        .Agg { arg, .. } => 1 + size(arg),
+        .Call { args, .. } => { let n: u64 = 1; for v in args { n += size(v) }; n }
+        .Window(w) => {
+            let n: u64 = 1
+            for v in w[0].args { n += size(v) }
+            for v in w[0].by { n += size(v) }
+            for k in w[0].order { n += size(k.e) }
+            n
+        }
+        _ => 1,
+    }
+}
+
+fn Parser.count(mut p: Parser) fails { SqlError } {
+    p.nodes += 1
+    if p.nodes > MAX_NODES { fail err("expression has too many operators") }
+}
+
+fn Parser.expr(mut p: Parser) -> Expr fails { SqlError } {
+    if p.depth == p.floor { p.nodes = 0 }
+    p.enter()?
+    let e = p.binary(0)?
+    p.depth -= 1
+    e
+}
+
+fn Parser.where_(mut p: Parser) -> Option<Expr> fails { SqlError } {
+    if p.word("WHERE") { .Some(p.expr()?) } else { .None }
+}
+
+fn column_at(cols: Vec<ColDef>, name: str) -> u64 fails { SqlError } {
+    for i in 0..cols.len() { if same(cols[i].name, name) { return i } }
+    fail err("no such column: $name")
+}
+
+/// Reads `parent [(col)]` after REFERENCES.
+fn Parser.references(mut p: Parser, col: u64, mut fks: Vec<ForeignKey>) fails { SqlError } {
+    let to_table = p.name()?
+    let to_col = if p.sym("(") {
+        let c = p.name()?
+        p.want(.Symbol, ")")?
+        c
+    } else { "" }
+    fks.push(ForeignKey { col, to_table, to_col })
+}
+
+/// The CHECK expression, keeping its original SQL text for the catalogue and disk.
+fn Parser.check_text(mut p: Parser) -> str fails { SqlError } {
+    p.want(.Symbol, "(")?
+    let start = p.at
+    let _ = p.expr()?
+    let end = p.at
+    p.want(.Symbol, ")")?
+    if end <= start { fail err("empty CHECK") }
+    p.src[p.toks[start].from..p.toks[end - 1].to].clone()
+}
+
+/// Parses a single expression, for CHECK constraints read back from disk.
+pub fn parse_expr(sql: str) -> Expr fails { SqlError } {
+    let p = Parser { toks: lex(sql)?, at: 0, depth: 0, nodes: 0, subs: [], withs: [], overs: 0, floor: 0, src: sql.clone() }
+    let e = p.expr()?
+    if p.toks[p.at].kind != .End {
+        let near = p.toks[p.at].text.clone()
+        fail err("unexpected '$near'")
+    }
+    e
+}
+
+fn Parser.create(mut p: Parser) -> Stmt fails { SqlError } {
+    let unique = p.word("UNIQUE")
+    if p.word("INDEX") {
+        let name = p.name()?
+        p.want(.Word, "ON")?
+        let table = p.name()?
+        p.want(.Symbol, "(")?
+        let col = p.name()?
+        p.want(.Symbol, ")")?
+        return .CreateIndex { name, table, col, unique }
+    }
+    if unique { fail err("expected INDEX after UNIQUE") }
+    p.want(.Word, "TABLE")?
+    let if_new = p.word("IF")
+    if if_new { p.want(.Word, "NOT")?; p.want(.Word, "EXISTS")? }
+    let name = p.name()?
+    let cols: Vec<ColDef> = []
+    let pk: Option<u64> = .None
+    let not_null: Vec<bool> = []
+    let uniques: Vec<u64> = []
+    let defaults: Vec<Option<Expr>> = []
+    let checks: Vec<str> = []
+    let fks: Vec<ForeignKey> = []
+    p.want(.Symbol, "(")?
+    while true {
+        let table_cons = p.peek_is(.Word, "CONSTRAINT") || p.peek_is(.Word, "PRIMARY") || p.peek_is(.Word, "UNIQUE")
+            || p.peek_is(.Word, "CHECK") || p.peek_is(.Word, "FOREIGN")
+        if table_cons {
+            if p.word("CONSTRAINT") { let _ = p.name()? }
+            if p.word("PRIMARY") {
+                p.want(.Word, "KEY")?
+                p.want(.Symbol, "(")?
+                let col = p.name()?
+                p.want(.Symbol, ")")?
+                let k = column_at(cols, col)?
+                if cols[k].ty != .Integer || pk.is_some() { fail err("one INTEGER column can be the primary key") }
+                pk = .Some(k)
+            } else if p.word("UNIQUE") {
+                p.want(.Symbol, "(")?
+                let col = p.name()?
+                p.want(.Symbol, ")")?
+                uniques.push(column_at(cols, col)?)
+            } else if p.word("CHECK") {
+                checks.push(p.check_text()?)
+            } else if p.word("FOREIGN") {
+                p.want(.Word, "KEY")?
+                p.want(.Symbol, "(")?
+                let col = p.name()?
+                p.want(.Symbol, ")")?
+                let k = column_at(cols, col)?
+                p.want(.Word, "REFERENCES")?
+                p.references(k, mut fks)?
+            } else { fail err("expected a table constraint") }
+        } else {
+            let col = p.name()?
+            for c in cols { if same(c.name, col) { fail err("duplicate column '$col'") } }
+            let ty: Type = if p.word("INTEGER") { .Integer } else if p.word("REAL") { .Real } else if p.word("TEXT") { .Text }
+                else { fail err("column '$col' needs a type: INTEGER, REAL or TEXT") }
+            let null_ok = true
+            let this_default: Option<Expr> = .None
+            while true {
+                if p.word("CONSTRAINT") { let _ = p.name()? }
+                if p.word("PRIMARY") {
+                    p.want(.Word, "KEY")?
+                    if ty != .Integer || pk.is_some() { fail err("one INTEGER column can be the primary key") }
+                    pk = .Some(cols.len())
+                } else if p.word("NOT") {
+                    p.want(.Word, "NULL")?
+                    null_ok = false
+                } else if p.word("NULL") {
+                    null_ok = true
+                } else if p.word("UNIQUE") {
+                    uniques.push(cols.len())
+                } else if p.word("DEFAULT") {
+                    if this_default.is_some() { fail err("duplicate DEFAULT") }
+                    this_default = .Some(p.expr()?)
+                } else if p.word("CHECK") {
+                    checks.push(p.check_text()?)
+                } else if p.word("REFERENCES") {
+                    p.references(cols.len(), mut fks)?
+                } else { break }
+            }
+            cols.push(ColDef { name: move col, ty })
+            not_null.push(!null_ok)
+            defaults.push(move this_default)
+        }
+        if !p.sym(",") { break }
+    }
+    p.want(.Symbol, ")")?
+    if !p.subs.is_empty() { fail err("a subquery is not allowed in CREATE TABLE") }
+    .CreateTable { name, cols, pk, not_null, uniques, defaults, checks, fks, if_new }
+}
+
+fn Parser.insert(mut p: Parser) -> Stmt fails { SqlError } {
+    p.want(.Word, "INTO")?
+    let table = p.name()?
+    let cols: Vec<str> = []
+    if p.sym("(") {
+        while true {
+            cols.push(p.name()?)
+            if !p.sym(",") { break }
+        }
+        p.want(.Symbol, ")")?
+    }
+    p.want(.Word, "VALUES")?
+    let rows: Vec<Vec<Expr>> = []
+    while true {
+        p.want(.Symbol, "(")?
+        let row: Vec<Expr> = []
+        while true {
+            row.push(p.expr()?)
+            if !p.sym(",") { break }
+        }
+        p.want(.Symbol, ")")?
+        rows.push(move row)
+        if !p.sym(",") { break }
+    }
+    .Insert { table, cols, rows }
+}
+
+/// A table, a name from WITH, or a query in brackets.
+fn Parser.source(mut p: Parser) -> From fails { SqlError } {
+    if p.sym("(") {
+        let at = p.sub([])?
+        return From { table: "", name: p.alias()?, sub: .Some(at) }
+    }
+    let table = p.name()?
+    let sub: Option<u64> = .None
+    for w in p.withs { if same(w.0, table) { sub = .Some(w.1) } }
+    let name = p.alias()?
+    if name.is_empty() { name = table.clone() }
+    From { table, name, sub }
+}
+
+/// A whole query, with any WITH before it and UNION after it.
+fn Parser.query(mut p: Parser) -> Select fails { SqlError } {
+    let known = p.withs.len()
+    let overs = p.overs
+    if p.word("WITH") {
+        if p.peek_is(.Word, "RECURSIVE") { fail err("WITH RECURSIVE is not supported") }
+        while true {
+            let name = p.name()?
+            let names: Vec<str> = []
+            if p.sym("(") {
+                while true {
+                    names.push(p.name()?)
+                    if !p.sym(",") { break }
+                }
+                p.want(.Symbol, ")")?
+            }
+            p.want(.Word, "AS")?
+            p.want(.Symbol, "(")?
+            let at = p.sub(move names)?
+            p.withs.push((move name, at))
+            if !p.sym(",") { break }
+        }
+    }
+    p.want(.Word, "SELECT")?
+    let s = p.select()?
+    let parts: Vec<u64> = []
+    let ops: Vec<SetOp> = []
+    while true {
+        let op: SetOp = if p.word("UNION") { if p.word("ALL") { .All } else { .Union } }
+            else if p.word("EXCEPT") { .Except } else if p.word("INTERSECT") { .Intersect } else { break }
+        ops.push(op)
+        p.want(.Word, "SELECT")?
+        let next = p.select()?
+        std.mem.swap(mut s, mut next)
+        parts.push(p.keep(.One(move next), []))
+    }
+    if !parts.is_empty() {
+        // ORDER BY and LIMIT belong to the whole, so they go on a query that reads it.
+        let whole = Select { items: [], names: [], distinct: false, from: From { table: "", name: "", sub: .None },
+            joins: [], filter: .None, group: [], having: .None, order: [], limit: .None, offset: 0, windows: false }
+        std.mem.swap(mut s, mut whole)
+        parts.push(p.keep(.One(move whole), []))
+        s.from.sub = .Some(p.keep(.Merge { parts, ops }, []))
+    }
+    s.order = p.order_by()?
+    if p.word("LIMIT") {
+        s.limit = .Some(p.rows("LIMIT")?)
+        if p.word("OFFSET") { s.offset = p.rows("OFFSET")? }
+    }
+    p.withs.truncate(known)
+    s.windows = p.overs > overs
+    s
+}
+
+fn Parser.order_by(mut p: Parser) -> Vec<OrderBy> fails { SqlError } {
+    let order: Vec<OrderBy> = []
+    if p.word("ORDER") {
+        p.want(.Word, "BY")?
+        while true {
+            let e = p.expr()?
+            let desc = p.word("DESC")
+            if !desc { let _ = p.word("ASC") }
+            order.push(OrderBy { e: move e, desc })
+            if !p.sym(",") { break }
+        }
+    }
+    order
+}
+
+/// One SELECT, up to its ORDER BY.
+fn Parser.select(mut p: Parser) -> Select fails { SqlError } {
+    let overs = p.overs
+    let items: Vec<Expr> = []
+    let names: Vec<str> = []
+    let distinct = p.word("DISTINCT")
+    let alone = p.sym("*")
+    if alone && p.sym(",") {
+        items.push(.Name { table: "", name: "*" })
+        names.push("")
+        alone = false
+    }
+    while !alone {
+        if p.sym("*") { items.push(.Name { table: "", name: "*" }); names.push("") }
+        else { items.push(p.expr()?); names.push(p.alias()?) }
+        if !p.sym(",") { break }
+    }
+    p.want(.Word, "FROM")?
+    let from = p.source()?
+    let joins: Vec<Join> = []
+    while true {
+        let outer = p.word("LEFT")
+        if outer { let _ = p.word("OUTER") }
+        if outer || p.word("INNER") { p.want(.Word, "JOIN")? } else if !p.word("JOIN") { break }
+        let with = p.source()?
+        p.want(.Word, "ON")?
+        if joins.len() == 63 { fail err("a query can join at most 64 tables") }
+        joins.push(Join { with, on: p.expr()?, outer })
+    }
+    let filter = p.where_()?
+    let group: Vec<Expr> = []
+    if p.word("GROUP") {
+        p.want(.Word, "BY")?
+        while true {
+            group.push(p.expr()?)
+            if !p.sym(",") { break }
+        }
+    }
+    let having: Option<Expr> = if p.word("HAVING") { .Some(p.expr()?) } else { .None }
+    Select { items, names, distinct, from, joins, filter, group, having, order: [], limit: .None, offset: 0, windows: p.overs > overs }
+}
+
+fn Parser.update(mut p: Parser) -> Stmt fails { SqlError } {
+    let table = p.name()?
+    p.want(.Word, "SET")?
+    let sets: Vec<Set> = []
+    while true {
+        let col = p.name()?
+        p.want(.Symbol, "=")?
+        sets.push(Set { col: move col, e: p.expr()? })
+        if !p.sym(",") { break }
+    }
+    .Update { table, sets, filter: p.where_()? }
+}
+
+pub fn parse(sql: str) -> Parsed fails { SqlError } {
+    let p = Parser { toks: lex(sql)?, at: 0, depth: 0, nodes: 0, subs: [], withs: [], overs: 0, floor: 0, src: sql.clone() }
+    let s: Stmt = if p.asks() { .Select(p.query()?) }
+        else if p.word("INSERT") { p.insert()? }
+        else if p.word("UPDATE") { p.update()? }
+        else if p.word("DELETE") {
+            p.want(.Word, "FROM")?
+            let table = p.name()?
+            .Delete { table, filter: p.where_()? }
+        }
+        else if p.word("CREATE") { p.create()? }
+        else if p.word("DROP") {
+            p.want(.Word, "TABLE")?
+            let if_there = p.word("IF")
+            if if_there { p.want(.Word, "EXISTS")? }
+            .DropTable { name: p.name()?, if_there }
+        }
+        else if p.word("SHOW") {
+            if p.word("TABLES") { .ShowTables }
+            else if p.word("COLUMNS") {
+                p.want(.Word, "FROM")?
+                .ShowColumns { table: p.name()? }
+            } else if p.word("CONSTRAINTS") {
+                let table: Option<str> = if p.word("FROM") { .Some(p.name()?) } else { .None }
+                .ShowConstraints { table }
+            } else if p.word("INDEXES") {
+                let table: Option<str> = if p.word("FROM") { .Some(p.name()?) } else { .None }
+                .ShowIndexes { table }
+            } else if p.word("STATISTICS") {
+                let table: Option<str> = if p.word("FROM") { .Some(p.name()?) } else { .None }
+                .ShowStatistics { table }
+            } else { fail err("unknown SHOW: try TABLES, COLUMNS, CONSTRAINTS, INDEXES or STATISTICS") }
+        }
+        else if p.word("BEGIN") { .Begin }
+        else if p.word("COMMIT") { .Commit }
+        else if p.word("ROLLBACK") { .Rollback }
+        else { fail err("unknown statement") }
+    let _ = p.sym(";")
+    if p.toks[p.at].kind != .End {
+        let near = p.toks[p.at].text.clone()
+        fail err("unexpected '$near'")
+    }
+    Parsed { stmt: move s, subs: move p.subs }
+}

@@ -1,0 +1,58 @@
+namespace bloodrow
+
+priv fn refused(sql: str) -> bool { (try parse(sql)) is .Err(_) }
+
+test "parses and refuses" {
+    assert parse("select a, count(*) from t where a >= -1 group by a order by a desc limit 3;")?.stmt is .Select(_)
+    assert parse("INSERT INTO t VALUES (1, 'it''s', -9223372036854775808)")?.stmt is .Insert { .. }
+    assert refused("SELECT * FROM")
+    assert refused("SELECT * FROM t WHERE 'open")
+    assert refused("SELECT * FROM t extra stuff")
+    assert refused("")
+}
+
+test "parses schema rules and catalogue statements" {
+    assert parse("CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, age INTEGER DEFAULT 18 CHECK (age >= 0), city TEXT DEFAULT 'York')")?.stmt is .CreateTable { .. }
+    assert parse("CREATE TABLE o (id INTEGER PRIMARY KEY, uid INTEGER NOT NULL, CONSTRAINT fk FOREIGN KEY (uid) REFERENCES u (id), UNIQUE (uid), CHECK (uid > 0))")?.stmt is .CreateTable { .. }
+    assert parse("CREATE UNIQUE INDEX u_email ON u (email)")?.stmt is .CreateIndex { .. }
+    assert parse("SHOW CONSTRAINTS")?.stmt is .ShowConstraints { .. }
+    assert parse("SHOW INDEXES FROM o")?.stmt is .ShowIndexes { .. }
+    assert parse("SHOW STATISTICS FROM u")?.stmt is .ShowStatistics { .. }
+    assert refused("CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER DEFAULT)")
+    assert refused("CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER CHECK ())")
+    assert refused("CREATE TABLE t (id INTEGER PRIMARY KEY, id TEXT)")
+    assert refused("CREATE TABLE t (id INTEGER CHECK (id IN (SELECT id FROM t)))")
+}
+
+test "deep nesting is an error, not a crash" {
+    let s: str = "SELECT * FROM t WHERE "
+    for _i in 0..100000 { s.push("(") }
+    assert refused(s)
+    let chain: str = "SELECT * FROM t WHERE a"
+    for _i in 0..100000 { chain.push(" + a") }
+    assert refused(chain)
+    // Chains inside brackets add up too.
+    let both: str = "SELECT * FROM t WHERE "
+    for _i in 0..150 { both.push("(") }
+    both.push("a")
+    for _i in 0..150 { for _j in 0..150 { both.push(" + a") }; both.push(")") }
+    assert refused(both)
+    let between: str = "SELECT * FROM t WHERE a"
+    for _i in 0..60 { between.push(" BETWEEN 0 AND 1") }
+    assert refused(between)
+    let joins: str = "SELECT * FROM t"
+    for _i in 0..64 { joins.push(" JOIN t ON 1 = 1") }
+    assert refused(joins)
+    let inside: str = "SELECT * FROM t"
+    for _i in 0..5000 { inside = "SELECT * FROM ($inside)" }
+    assert refused(inside)
+    // Each expression has its own count, in a subquery too.
+    let long = "a"
+    for _i in 0..299 { long.push(" + a") }
+    let wide = "SELECT a"
+    for _i in 0..8 { wide.push(", $long") }
+    assert !refused("SELECT * FROM ($wide FROM t)")
+    let fine: str = "SELECT * FROM t WHERE a = 1"
+    for _i in 0..500 { fine.push(" OR a = 1") }
+    assert !refused(fine)
+}

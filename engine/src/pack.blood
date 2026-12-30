@@ -1,0 +1,108 @@
+namespace bloodrow
+
+// A table on disk, one column after another: like values sit together, so they compress well.
+// OP_ROWS, table u32, rows u64, then a block of row keys and one block per column.
+// Block: length u64, packed length u64, zstd bytes. A column's block is one kind byte per row (as in
+// put_value), then the values: whole numbers as the difference from the one before, REAL as 8 bytes,
+// TEXT as its length and bytes.
+
+/// Seven bits a byte, lowest first; the top bit means more follow.
+pub fn put_varint(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 128 { out.push_byte((x % 128 + 128).to_u8()); x = x / 128 }
+    out.push_byte(x.to_u8())
+}
+
+/// Folds the sign into the lowest bit, so small negative numbers stay short.
+pub fn zigzag(x: i64) -> u64 { ((x << 1) ^ (x >> 63)).to_u64() }
+pub fn unzigzag(z: u64) -> i64 { (z >> 1).to_i64() ^ -((z & 1).to_i64()) }
+
+fn put_block(mut out: std.bytes.Bytes, raw: std.bytes.Bytes) {
+    let z = std.compress.zstd.compress(raw.view_of())
+    out.push_u64_le(raw.len())
+    out.push_u64_le(z.len())
+    out.push_bytes(z)
+}
+
+fn pack(mut out: std.bytes.Bytes, table: u64, t: Table) {
+    out.push_byte(OP_ROWS)
+    out.push_u32_le(table.to_u32())
+    out.push_u64_le(t.rows.len())
+    let raw = std.bytes.Bytes.new()
+    let last: i64 = 0
+    t.rows.for_each { id, _row => { put_varint(mut raw, zigzag(id.wrapping_sub(last))); last = id } }
+    put_block(mut out, raw)
+    for c in 0..t.cols.len() {
+        raw.clear()
+        last = 0
+        t.rows.for_each { _id, row => raw.push_byte(match row[c] { .Null => 0, .Int(_) => 1, .Real(_) => 2, .Text(_) => 3 }) }
+        t.rows.for_each { _id, row =>
+            match row[c] {
+                .Null => {}
+                .Int(x) => { put_varint(mut raw, zigzag(x.wrapping_sub(last))); last = x }
+                .Real(x) => raw.push_u64_le(x.to_bits()),
+                .Text(s) => { put_varint(mut raw, s.len()); raw.push_str(s) }
+            }
+        }
+        put_block(mut out, raw)
+    }
+}
+
+fn Decoder.varint(mut d: Decoder) -> u64 fails { Damaged } {
+    let v: u64 = 0
+    for i in 0..10u64 {
+        let b = d.u8()?.to_u64()
+        v = v | ((b & 127) << (7 * i))
+        if b < 128 { return v }
+    }
+    fail Damaged { why: "number is too long" }
+}
+
+fn Decoder.bytes(mut d: Decoder, n: u64) -> Vec<u8> fails { Damaged } {
+    let v = d.r.take(n)
+    let .Some(b) = v else { fail Damaged { why: "short record" } }
+    b.to_vec()
+}
+
+fn Decoder.block(mut d: Decoder) -> Vec<u8> fails { Damaged } {
+    let len = d.u64()?
+    let packed = d.u64()?
+    let z = d.bytes(packed)?
+    let raw: Option<Vec<u8>> = try std.compress.zstd.decompress(z, len)
+    let .Some(v) = move raw else { fail Damaged { why: "packed column does not open" } }
+    if v.len() != len { fail Damaged { why: "packed column has the wrong length" } }
+    v
+}
+
+fn unpack(mut t: Table, mut d: Decoder) fails { Damaged } {
+    let n = d.u64()?
+    let raw = d.block()?
+    // Every key takes at least a byte, so a bad count cannot ask for endless memory.
+    if n > raw.len() { fail Damaged { why: "too few row keys" } }
+    let ids: Vec<i64> = Vec.with_capacity(n)
+    let rows: Vec<Vec<Value>> = Vec.with_capacity(n)
+    let keys = Decoder { r: std.bytes.Reader.new(raw) }
+    let last: i64 = 0
+    for _i in 0..n {
+        last = last.wrapping_add(unzigzag(keys.varint()?))
+        ids.push(last)
+        rows.push(Vec.with_capacity(t.cols.len()))
+    }
+    for _c in 0..t.cols.len() {
+        let col = d.block()?
+        if n > col.len() { fail Damaged { why: "short column" } }
+        let v = Decoder { r: std.bytes.Reader.new(col[n..col.len()]) }
+        last = 0
+        for i in 0..n {
+            rows[i].push(match col[i] {
+                0 => .Null,
+                1 => { last = last.wrapping_add(unzigzag(v.varint()?)); .Int(last) }
+                2 => .Real(std.f64.from_bits(v.u64()?)),
+                3 => { let len = v.varint()?; .Text(v.text_of(len)?) }
+                _ => fail Damaged { why: "unknown value type" },
+            })
+        }
+    }
+    let i: u64 = 0
+    for row in move rows { let _ = t.rows.replace(ids[i], move row); i += 1 }
+}

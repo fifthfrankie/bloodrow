@@ -1,0 +1,223 @@
+namespace bloodrow
+
+/// The database is one file: this mark, one frame of packed tables, then one frame per transaction
+/// committed since. Frame: length u64, CRC of the payload u32, CRC of those 12 bytes u32, payload.
+priv const MARK: str = "bloodrw1"
+priv const HEAD: u64 = 16
+
+fn frame(mut out: std.bytes.Bytes, payload: [u8]) {
+    let at = out.len()
+    out.push_u64_le(payload.len())
+    out.push_u32_le(std.hash.crc32c(payload))
+    let sum = std.hash.crc32c(out.view_range(at, at + 12))
+    out.push_u32_le(sum)
+    out.push_bytes(payload)
+}
+
+/// The end of a whole, undamaged frame at `at`, if there is one.
+fn frame_end(d: [u8], at: u64) -> Option<u64> {
+    if d.len() - at < HEAD { return .None }
+    let r = std.bytes.Reader.new(d[at..at + HEAD])
+    let len = r.u64_le() ?? 0
+    let sum = r.u32_le() ?? 0
+    let head = r.u32_le() ?? 0
+    if std.hash.crc32c(d[at..at + 12]) != head || len == 0 || len > d.len() - at - HEAD { return .None }
+    let end = at + HEAD + len
+    if std.hash.crc32c(d[at + HEAD..end]) != sum { return .None }
+    .Some(end)
+}
+
+@derive(Show)
+pub struct Damaged { why: str }
+
+struct Decoder { r: std.bytes.Reader }
+
+fn Decoder.u8(mut d: Decoder) -> u8 fails { Damaged } { let v = d.r.u8(); let .Some(x) = v else { fail Damaged { why: "short record" } }; x }
+fn Decoder.u32(mut d: Decoder) -> u64 fails { Damaged } { let v = d.r.u32_le(); let .Some(x) = v else { fail Damaged { why: "short record" } }; x.to_u64() }
+fn Decoder.u64(mut d: Decoder) -> u64 fails { Damaged } { let v = d.r.u64_le(); let .Some(x) = v else { fail Damaged { why: "short record" } }; x }
+fn Decoder.text(mut d: Decoder) -> str fails { Damaged } {
+    let n = d.u32()?
+    d.text_of(n)?
+}
+fn Decoder.text_of(mut d: Decoder, n: u64) -> str fails { Damaged } {
+    let v = d.r.take(n)
+    let .Some(b) = v else { fail Damaged { why: "short text" } }
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => fail Damaged { why: "text is not UTF-8" } }
+}
+fn Decoder.value(mut d: Decoder) -> Value fails { Damaged } {
+    match d.u8()? {
+        0 => .Null,
+        1 => .Int(d.u64()?.to_i64()),
+        2 => .Real(std.f64.from_bits(d.u64()?)),
+        3 => .Text(d.text()?),
+        _ => fail Damaged { why: "unknown value type" },
+    }
+}
+
+/// Applies one committed transaction.
+fn Db.replay(mut db: Db, payload: [u8]) fails { Damaged } {
+    let d = Decoder { r: std.bytes.Reader.new(payload) }
+    while d.r.remaining() > 0 {
+        let op = d.u8()?
+        if op == OP_BASE { continue }
+        if op == OP_TABLE {
+            let name = d.text()?
+            let pk = d.u32()?
+            let n = d.u32()?
+            let cols: Vec<ColDef> = []
+            let not_null: Vec<bool> = []
+            let defaults: Vec<Option<Value>> = []
+            for _i in 0..n {
+                let ty: Type = match d.u8()? { 0 => .Integer, 1 => .Real, 2 => .Text, _ => fail Damaged { why: "unknown column type" } }
+                cols.push(ColDef { name: d.text()?, ty })
+                not_null.push(false)
+                defaults.push(.None)
+            }
+            let key: Option<u64> = if pk < n { .Some(pk) } else { .None }
+            db.tables.push(Table { name, cols, pk: key, rows: std.BTreeMap.new(), indexes: [],
+                not_null, defaults })
+            continue
+        }
+        let ti = d.u32()?
+        if ti >= db.tables.len() { fail Damaged { why: "unknown table" } }
+        if op == OP_PUT {
+            let id = d.u64()?.to_i64()
+            let n = db.tables[ti].cols.len()
+            let row: Vec<Value> = Vec.with_capacity(n)
+            for _i in 0..n { row.push(d.value()?) }
+            let _ = db.tables[ti].set(id, .Some(move row))
+            db.loose += 1
+        } else if op == OP_DEL {
+            let id = d.u64()?.to_i64()
+            let _ = db.tables[ti].set(id, .None)
+            db.loose += 1
+        } else if op == OP_INDEX || op == OP_UNIQUE_INDEX {
+            let col = d.u32()?
+            if col >= db.tables[ti].cols.len() { fail Damaged { why: "unknown column" } }
+            let name = d.text()?
+            let unique = op == OP_UNIQUE_INDEX
+            db.tables[ti].indexes.push(Index { name, col, unique, built: false, keys: std.BTreeSet.new() })
+        } else if op == OP_NOTNULL {
+            let col = d.u32()?
+            if col >= db.tables[ti].cols.len() { fail Damaged { why: "unknown column" } }
+            db.tables[ti].not_null[col] = true
+        } else if op == OP_DEFAULT {
+            let col = d.u32()?
+            if col >= db.tables[ti].cols.len() { fail Damaged { why: "unknown column" } }
+            db.tables[ti].defaults[col] = .Some(d.value()?)
+        } else if op == OP_CHECK {
+            db.tables[ti].checks.push(d.text()?)
+        } else if op == OP_FK {
+            let col = d.u32()?
+            if col >= db.tables[ti].cols.len() { fail Damaged { why: "unknown column" } }
+            let to_table = d.text()?
+            let to_col = d.text()?
+            db.tables[ti].fks.push(ForeignKey { col, to_table, to_col })
+        } else if op == OP_DROP {
+            db.loose += db.tables[ti].rows.len()
+            let _ = try db.tables.remove(ti)
+        } else if op == OP_ROWS {
+            unpack(mut db.tables[ti], mut d)?
+        } else {
+            fail Damaged { why: "unknown record" }
+        }
+    }
+}
+
+/// Opens or creates the database. A half-written last transaction was never acknowledged, so it is
+/// cut off. Damage to the last transaction on the disk looks the same, so the cut bytes are kept in a
+/// file beside the database and `cut` names it. Damage with a good transaction after it is refused,
+/// because cutting there would lose data. So is damage to the packed tables, which are never half-written.
+pub fn open(path: str) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let db = Db {}
+    if !std.sys.Fs.exists(path)? {
+        db.rewrite(path)?
+        return db
+    }
+    let file = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut file)?
+    let d = file.view_of()
+    let at = MARK.len()
+    if d.len() < at || !d[0..at].eq(MARK) { fail Damaged { why: "not a Bloodrow database" } }
+    while at < d.len() {
+        let .Some(end) = frame_end(d, at) else { break }
+        db.replay(d[at + HEAD..end])?
+        if at == MARK.len() { db.packed_bytes = end - at } else { db.loose_bytes += end - at }
+        at = end
+    }
+    if at == MARK.len() { fail Damaged { why: "the packed tables are damaged" } }
+    if at < d.len() {
+        for later in at + 1..d.len() {
+            if frame_end(d, later).is_some() { fail Damaged { why: "damaged at byte $at, with committed data after it" } }
+        }
+        let n: u64 = 1
+        while std.sys.Fs.exists("$path.cut$n")? { n += 1 }
+        std.sys.Fs.write("$path.cut$n", d[at..d.len()].to_vec())?
+        db.cut = .Some("$path.cut$n")
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, at)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    db
+}
+
+/// Makes the finished transaction durable. If this fails the engine must stop: the disk's state is
+/// unknown until the file is read again.
+pub fn Db.commit(mut db: Db, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !db.redo.is_empty() {
+        db.loose_bytes += db.redo.len()
+        let out = std.bytes.Bytes.with_capacity(db.redo.len() + HEAD)
+        frame(mut out, db.redo.view_of())
+        // shortcut: opens the file for every commit, keep it open if commits ever cost less than the disk flush
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, out.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    db.loose += db.undo.len()
+    for u in db.undo { if u is .Drop { t, .. } { for gone in t { db.loose += gone.rows.len() } } }
+    db.undo.clear()
+    db.redo.clear()
+}
+
+fn Db.live(db: Db) -> u64 {
+    let n: u64 = 0
+    for t in db.tables { n += t.rows.len() }
+    n
+}
+
+/// Packs the file once the changes since the last time outnumber the rows.
+pub fn Db.tidy(mut db: Db, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if db.loose > 2 * db.live() + 10_000 { db.rewrite(path)? }
+}
+
+/// Drops an unfinished transaction. Packs sooner than `tidy` does, as nobody is waiting for an answer.
+/// Everything committed is already safe, so a failure to pack, as in a read-only folder, does no harm.
+pub fn Db.close(mut db: Db, path: str) needs { std.sys.Fs } {
+    db.unwind(0)
+    db.redo.clear()
+    if db.loose > db.live() / 4 + 1000 || db.loose_bytes > db.packed_bytes + 1_048_576 {
+        try { db.rewrite(path)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+/// Replaces the file with one holding only packed tables.
+pub fn Db.rewrite(mut db: Db, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(OP_BASE)
+    for ti in 0..db.tables.len() {
+        put_table(mut body, db.tables[ti])
+        put_constraints(mut body, ti, db.tables[ti])
+        pack(mut body, ti, db.tables[ti])
+        for ix in db.tables[ti].indexes { put_index(mut body, ti, ix.name, ix.col, ix.unique) }
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32)
+    out.push_str(MARK)
+    frame(mut out, body.view_of())
+    db.packed_bytes = out.len()
+    // Swaps the file in whole, flushed to the disk first, and keeps its access permissions.
+    std.sys.Fs.write(path, out.into_vec())?
+    db.loose = 0
+    db.loose_bytes = 0
+}

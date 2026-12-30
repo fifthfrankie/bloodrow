@@ -1,0 +1,6 @@
+namespace bloodrow
+
+test "a zero-width run that claims to be endless stops at the values needed" {
+    let d = Decoder { r: std.bytes.Reader.new([255, 255, 255, 255, 255, 255, 255, 255, 127, 9]) }
+    assert d.hybrid(0, 5)?.len() == 5
+}

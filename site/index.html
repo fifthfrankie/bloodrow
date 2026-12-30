@@ -1,0 +1,542 @@
+<!doctype html>
+<html lang="en-GB">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloodrow</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' aria-hidden='true'%3E%3Cpath fill='%23DC1F3A' d='M50 4C50 4 16 43 16 63a34 33 0 0 0 68 0C84 43 50 4 50 4Z'/%3E%3Cg fill='%23FFF3E8'%3E%3Crect x='28' y='50' width='44' height='8' rx='4'/%3E%3Crect x='28' y='63' width='44' height='8' rx='4'/%3E%3Crect x='28' y='76' width='44' height='8' rx='4'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="/vendor/fonts.css">
+<style>
+  :root { color-scheme: light dark; --bg: light-dark(#FFF3E8, #0A0405); --text: light-dark(#0A0405, #FFF3E8); --muted: light-dark(#6e5257, #b89ca0); --line: light-dark(#e3cdbf, #32191e); --soft: light-dark(#fffaf5, #150A0C); --raise: light-dark(#fbeadd, #1f0f12); --accent: light-dark(#7A0F22, #FF5A6E); --faster: #2a78d6; --slower: #d9642b; --mono: 'JetBrains Mono', ui-monospace, Menlo, monospace; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 Inter, system-ui, sans-serif; color: var(--text); background: var(--bg); height: 100vh; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+  header { display: flex; gap: 0 28px; align-items: center; padding: 0 20px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  h1 { display: flex; gap: 8px; align-items: center; margin: 0; font: 20px/1 Anton, Impact, sans-serif; letter-spacing: .5px; text-transform: uppercase; }
+  h1 svg { width: 24px; height: 24px; }
+  h2 { font: 600 14px/1.5 Inter, system-ui, sans-serif; margin: 0 0 6px; }
+  h2::first-letter { text-transform: uppercase; }
+  a { color: var(--accent); }
+  button, select { font: inherit; padding: 5px 12px; border: 1px solid var(--line); border-radius: 5px; background: var(--soft); color: inherit; cursor: pointer; }
+  button:hover, select:hover { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: wait; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  nav { display: flex; gap: 20px; }
+  nav button { padding: 13px 0 11px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); }
+  nav button:hover { color: var(--text); }
+  nav button[aria-pressed=true] { border-color: #DC1F3A; color: var(--text); font-weight: 600; }
+  #db { margin-left: auto; }
+  .primary { background: #DC1F3A; border-color: #DC1F3A; color: #fff; font-weight: 600; }
+  .primary:hover { background: #c01a32; }
+  .layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-height: 0; }
+  main { min-height: 0; min-width: 0; }
+  aside { border-right: 1px solid var(--line); padding: 16px 12px 16px 20px; overflow: auto; }
+  summary { display: flex; gap: 8px; align-items: center; padding: 2px 0; cursor: pointer; }
+  summary::before { content: "›"; width: 8px; color: var(--muted); }
+  details[open] > summary::before { transform: rotate(90deg); }
+  summary button { margin-left: auto; padding: 1px 6px; border-color: transparent; background: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  details ul, .node ul { list-style: none; margin: 0; font: 12px/1.9 var(--mono); }
+  details ul { padding: 0 6px 8px 16px; }
+  .node ul { padding: 6px 12px 8px; }
+  li { display: flex; gap: 8px; align-items: center; }
+  li small { margin-left: auto; color: var(--muted); }
+  .tag { font: 11px Inter, system-ui, sans-serif; color: var(--accent); }
+  .agent { margin-top: 24px; padding-top: 14px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+  .agent button { padding: 0; border: 0; background: none; color: var(--accent); text-decoration: underline; }
+  .agent p { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; }
+  .view { overflow: auto; padding: 16px 20px; min-width: 0; }
+  .card { border: 1px solid var(--line); border-radius: 5px; background: var(--soft); margin-bottom: 20px; overflow: hidden; }
+  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 12px; border-top: 1px solid var(--line); }
+  #history { width: 200px; max-width: 100%; min-width: 0; }
+  .bar span { margin-right: auto; color: var(--muted); font-size: 12px; }
+  textarea { display: block; width: 100%; min-height: 96px; font: 13px var(--mono); padding: 12px; border: 0; background: none; color: inherit; resize: vertical; }
+  .cm-editor { min-height: 96px; max-height: 40vh; font-size: 13px; }
+  .cm-editor .cm-scroller { font-family: var(--mono); min-height: 96px; }
+  .cm-editor .cm-gutters { background: none; border: 0; color: var(--muted); }
+  .cm-editor .cm-activeLine, .cm-editor .cm-activeLineGutter { background: none; }
+  .cm-editor .cm-cursor { border-left-color: var(--text); }
+  .cm-editor .cm-tooltip { background: var(--raise); border: 1px solid var(--line); color: var(--text); }
+  .tok-keyword { color: var(--accent); font-weight: 600; }
+  .tok-string { color: light-dark(#1f6f43, #8fd6a6); }
+  .tok-number { color: light-dark(#8a4b00, #ffc46b); }
+  .tok-comment { color: var(--muted); }
+  .scroll { overflow: auto; max-height: 50vh; }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 5px 24px 5px 12px; text-align: left; white-space: pre; border-bottom: 1px solid var(--line); }
+  th { position: sticky; top: 0; background: var(--raise); font-weight: 600; }
+  th button { border: 0; background: none; padding: 0; font-weight: 600; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: var(--raise); }
+  td.num, th.num { text-align: right; }
+  code { display: block; padding: 8px 12px; font: 12px var(--mono); color: var(--muted); white-space: pre-wrap; }
+  .note { margin: 0; padding: 8px 12px; }
+  .lead { max-width: 75ch; margin: 0 0 12px; color: var(--muted); }
+  .error { color: var(--accent); font-weight: 600; }
+  .null { opacity: .6; }
+  .diagram { position: relative; display: flex; flex-wrap: wrap; gap: 40px 90px; align-items: flex-start; padding: 8px 4px 24px 28px; }
+  .diagram svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; fill: none; stroke: var(--accent); stroke-width: 1.5; }
+  .node { position: relative; z-index: 1; min-width: 220px; margin: 0; }  /* above the lines, so none crosses a table's text */
+  .node h3 { margin: 0; padding: 6px 12px; font: 600 13px/1.5 var(--mono); border-bottom: 1px solid var(--line); background: var(--raise); }
+  .tiles { display: flex; flex-wrap: wrap; gap: 12px 48px; margin: 4px 0 20px; }
+  .tile h2 { margin: 0; font-weight: 400; color: var(--muted); }
+  .tile b { display: block; font-size: 20px; font-weight: 600; line-height: 1.4; font-variant-numeric: tabular-nums; }
+  .tile small { color: var(--muted); }
+  .group { margin-bottom: 24px; }
+  .row { display: grid; grid-template-columns: 220px minmax(80px, 1fr) 190px; gap: 12px; align-items: center; padding: 3px 0; border-top: 1px solid var(--line); }
+  .row:hover { background: var(--raise); }
+  .row span { overflow: hidden; text-overflow: ellipsis; font: 12px var(--mono); }
+  .row small { text-align: right; font-variant-numeric: tabular-nums; }
+  .track { position: relative; height: 10px; background: linear-gradient(var(--muted), var(--muted)) center/1px 100% no-repeat; }
+  .track i { position: absolute; top: 0; height: 100%; background: var(--muted); }
+  .track i.faster { left: 50%; background: var(--faster); }
+  .track i.slower { right: 50%; background: var(--slower); }
+  .track i.same { left: 50%; }
+  .examples button { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 16px; align-items: baseline; width: 100%; padding: 6px 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: none; text-align: left; }
+  .examples button:hover { background: var(--raise); }
+  .examples small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px var(--mono); color: var(--muted); }
+  .versus { display: grid; grid-template-columns: 80px minmax(60px, 1fr) 100px; gap: 10px; align-items: center; padding: 1px 12px; font-size: 12px; }
+  .versus:first-child { padding-top: 8px; }
+  .versus i { display: block; height: 8px; min-width: 2px; background: var(--muted); }
+  .versus i.ours { background: #DC1F3A; }
+  .eval { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 12px; align-items: start; border-top: 1px solid var(--line); }
+  .eval > button { padding: 6px 0; border: 0; background: none; text-align: left; }
+  .eval > button:hover { color: var(--accent); }
+  [hidden] { display: none !important; }
+  @media (max-width: 700px) {
+    header { padding-top: 8px; }
+    nav { order: 1; width: 100%; }
+    .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+    aside { border-right: 0; border-bottom: 1px solid var(--line); max-height: 26vh; }
+    .row { grid-template-columns: 1fr 90px; } .row small { grid-column: 1 / -1; text-align: left; }
+    .examples button, .eval { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .bar span { flex-basis: 100%; }
+  }
+</style>
+<header>
+  <h1><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" aria-hidden="true"><path fill="#DC1F3A" d="M50 4C50 4 16 43 16 63a34 33 0 0 0 68 0C84 43 50 4 50 4Z"/><g fill="#FFF3E8"><rect x="28" y="50" width="44" height="8" rx="4"/><rect x="28" y="63" width="44" height="8" rx="4"/><rect x="28" y="76" width="44" height="8" rx="4"/></g></svg>Bloodrow</h1>
+  <nav aria-label="View">
+    <button data-view="query" aria-pressed="true">Query</button>
+    <button data-view="evals" aria-pressed="false">Evals</button>
+    <button data-view="schema" aria-pressed="false">Schema</button>
+    <button data-view="bench" aria-pressed="false">Benchmarks</button>
+  </nav>
+  <select id="db" aria-label="Database"></select>
+</header>
+<div class="layout">
+  <aside aria-label="Tables"><h2>Tables</h2><div id="tables"></div>
+    <div class="agent"><h2>For agents</h2>
+      <p><button id="copy-agent">Copy as text</button>
+      <a href="/llms.txt" target="_blank" rel="noopener">llms.txt</a>
+      <a id="schema-link" href="/api/schema?db=demo" target="_blank" rel="noopener">Schema JSON</a></p></div>
+  </aside>
+  <main>
+    <div class="view" id="query" style="height:100%">
+      <div class="card">
+        <div id="editor"><textarea id="sql" aria-label="SQL" spellcheck="false">SELECT city, COUNT(*) FROM users GROUP BY city ORDER BY city</textarea></div>
+        <div class="bar"><button id="run" class="primary">Run ⌘↵</button>
+          <button id="compare" hidden>Compare with SQLite</button>
+          <button id="sample" hidden>Load sample data</button>
+          <span>Separate statements with ;</span>
+          <select id="history" aria-label="Recent queries"></select></div>
+      </div>
+      <div id="out" aria-live="polite"></div>
+      <h2>Try a query</h2>
+      <div id="examples" class="examples"></div>
+    </div>
+    <div class="view" id="evals" style="height:100%" hidden>
+      <p class="lead">Each query runs five times on Bloodrow and on SQLite. The middle time counts, and the answers must match. Bloodrow holds the data in memory and SQLite reads its file, so the speeds are not like for like. Neither has indexes.</p>
+      <p><button id="run-evals" class="primary">Run all evals</button></p>
+      <div id="eval-out" aria-live="polite"></div>
+    </div>
+    <div class="view" id="schema" style="height:100%" hidden></div>
+    <div class="view" id="bench" style="height:100%" hidden></div>
+  </main>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => Object.assign(document.createElement(tag), { textContent: text ?? "", className: cls ?? "" });
+const add = (parent, ...children) => (parent.append(...children), parent);
+const num = n => n.toLocaleString("en-GB");
+
+const SAMPLE = `CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, city TEXT);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id), amount REAL);
+CREATE INDEX orders_user ON orders (user_id);
+INSERT INTO users VALUES (1,'Ada','York'),(2,'Bob','Leeds'),(3,'Cat','York'),(4,'Dev',NULL);
+INSERT INTO orders VALUES (1,1,10.5),(2,1,0.25),(3,3,42.0),(4,2,7.75)`;
+
+async function api(path, body) {
+  const res = await fetch(path, body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error);
+  return data;
+}
+
+// The editor starts as a plain textarea and is upgraded if CodeMirror loads, so the site still works if that fails.
+const editor = { get: () => $("sql").value, set: text => { $("sql").value = text; }, complete: () => {} };
+let list = [], declared = [], suite = { questions: [], features: [] };
+const db = () => $("db").value;
+const NAMES = { real: "Real data · read-only", demo: "Demo · editable" };
+
+async function upgradeEditor() {
+  // Built from the npm packages listed in vendor/LICENSES.txt, so no outside code runs here.
+  const cm = await import("/vendor/editor.js");
+  const words = new cm.Compartment();
+  const sql = () => cm.sql({ upperCaseKeywords: true, schema: Object.fromEntries(list.map(t => [t.name, t.columns.map(c => c.name)])) });
+  const view = new cm.EditorView({ doc: editor.get(), extensions: [cm.basicSetup, cm.EditorView.lineWrapping, words.of(sql()), cm.syntaxHighlighting(cm.classHighlighter), cm.EditorView.contentAttributes.of({ "aria-label": "SQL" })] });
+  $("editor").replaceChildren(view.dom);
+  editor.get = () => view.state.doc.toString();
+  editor.set = text => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+  editor.complete = () => view.dispatch({ effects: words.reconfigure(sql()) });
+}
+
+function browse(name) {
+  switchTo("query");
+  editor.set(`SELECT * FROM ${name} LIMIT 100`);
+  run();
+}
+
+function columns(table) {
+  return add(el("ul"), ...table.columns.map(c => add(el("li"), el("span", c.name),
+    ...[c.key && el("span", "KEY", "tag"), c.indexed && el("span", "INDEX", "tag")].filter(Boolean), el("small", c.type))));
+}
+
+async function tables() {
+  [list, declared] = await Promise.all([api("/api/schema?db=" + db()), api("/api/links?db=" + db())]);
+  $("sample").hidden = db() !== "demo" || list.length > 0;
+  const open = new Set([...document.querySelectorAll("#tables details[open]")].map(d => d.dataset.name));
+  const drawn = new Set([...document.querySelectorAll("#tables details")].map(d => d.dataset.name));
+  $("tables").replaceChildren(...(list.length ? list.map(t => {
+    const box = add(el("details"), add(el("summary"), el("span", t.name)), columns(t));
+    box.dataset.name = t.name;
+    box.open = drawn.has(t.name) ? open.has(t.name) : list.length < 4;
+    const rows = el("button", num(t.rows));
+    rows.setAttribute("aria-label", `Browse ${t.name}, ${t.rows} rows`);
+    rows.title = "Show the first 100 rows";
+    rows.onclick = e => { e.preventDefault(); browse(t.name); };
+    box.firstChild.append(rows);
+    return box;
+  }) : [el("p", "No tables yet.")]));
+  editor.complete();
+  if (!$("schema").hidden) diagram();
+}
+
+// Links come from the database's foreign keys, then site/links.py for the real datasets; none are guessed.
+function diagram() {
+  const box = el("div", "", "diagram"), nodes = {};
+  for (const t of list) box.append(nodes[t.name] = add(el("div", "", "card node"), el("h3", t.name), columns(t)));
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  box.append(svg);
+  const links = declared.flatMap(l => {
+    const from = list.find(t => t.name.toLowerCase() === l.from_table.toLowerCase());
+    const i = from?.columns.findIndex(c => c.name.toLowerCase() === l.from_column.toLowerCase());
+    const to = list.find(t => t.name.toLowerCase() === l.to_table.toLowerCase());
+    return from && to && i >= 0 ? [{ from: from.name, i, to: to.name, label: `${from.name}.${from.columns[i].name} → ${to.name}.${l.to_column}` }] : [];
+  });
+  $("schema").replaceChildren(el("h2", list.length ? "Schema" : "No tables yet"), box,
+    ...(links.length ? [el("h2", "Relationships")] : []), ...links.map(l => el("code", l.label)));
+  const at = box.getBoundingClientRect();
+  for (const l of links) {
+    const a = nodes[l.from].querySelectorAll("li")[l.i].getBoundingClientRect(), b = nodes[l.to].querySelector("h3").getBoundingClientRect();
+    const right = b.left > a.left;
+    // Cards stacked in one column: loop round the left edge instead of crossing them.
+    const stacked = Math.abs(b.left - a.left) < a.width;
+    const x1 = (!stacked && right ? a.right + 10 : a.left - 10) - at.left, x2 = (stacked || right ? b.left : b.right) - at.left;
+    const y1 = a.top + a.height / 2 - at.top, y2 = b.top + b.height / 2 - at.top, mid = stacked ? Math.min(x1, x2) - 24 : (x1 + x2) / 2;
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", `M${x1} ${y1}C${mid} ${y1} ${mid} ${y2} ${x2} ${y2}`);
+    svg.append(path);
+  }
+}
+
+async function benchmarks() {
+  const data = await api("/api/bench");
+  if (!data) return $("bench").replaceChildren(el("p", "No benchmark results yet. Run bench/bench.py first."));
+  const { ours, sqlite } = data;
+  const rows = Object.entries(ours.workloads).flatMap(([name, b]) => {
+    const a = sqlite.workloads[name];
+    if (!a?.seconds || b.error?.startsWith("left out")) return [];
+    if (!b.seconds) return [{ name, group: b.group, x: null, verdict: "failed", error: b.error ?? "no time recorded" }];
+    const x = a.seconds / b.seconds;
+    // Same rule as bench.py: more than 10% apart and the runs do not overlap.
+    const verdict = x > 1.1 && b.max < a.min ? "faster" : x < 1 / 1.1 && b.min > a.max ? "slower" : "same";
+    return [{ name, group: b.group, x, verdict, a: a.seconds * 1000, b: b.seconds * 1000 }];
+  });
+  const count = v => rows.filter(r => r.verdict === v).length;
+  const timed = rows.filter(r => r.x), failed = count("failed");
+  const tile = (title, value, note) => add(el("div", "", "tile"), el("h2", title), el("b", value), el("small", note));
+  const size = sqlite.db_bytes / ours.db_bytes;
+  const out = [add(el("div", "", "tiles"),
+    tile("Speed against SQLite", `${Math.exp(timed.reduce((s, r) => s + Math.log(r.x), 0) / timed.length).toFixed(2)}×`, `geometric mean of ${timed.length} workloads`),
+    tile("Workloads", `${count("faster")} faster, ${count("same")} same, ${count("slower")} slower`, "a change counts above 10%"),
+    tile("File size", `${(ours.db_bytes / 1e6).toFixed(1)} MB`, `SQLite: ${(sqlite.db_bytes / 1e6).toFixed(1)} MB, ${size.toFixed(1)}× ours`))];
+  if (failed) out[0].append(tile("Failed", failed, "left out of the average"));
+  const full = el("a", "Full report, with every engine and size");
+  Object.assign(full, { href: "/report", target: "_blank" });
+  out.push(add(el("p"), full));
+  for (const group of new Set(rows.map(r => r.group))) {
+    out.push(add(el("div", "", "group"), el("h2", group), ...rows.filter(r => r.group === group).map(r => {
+      if (!r.x) return add(el("div", "", "row"), el("span", r.name), el("strong", `FAILED: ${r.error}`, "error"));
+      const bar = el("i", "", r.verdict);
+      bar.style.width = `${Math.min(Math.abs(Math.log10(r.x)) / 1.5, 1) * 50}%`;  // log scale, full half = 32×
+      if (r.verdict === "same") { bar.style.left = r.x < 1 ? "auto" : "50%"; bar.style.right = r.x < 1 ? "50%" : "auto"; }
+      const line = add(el("div", "", "row"), el("span", r.name), add(el("div", "", "track"), bar), el("small", `${r.x.toFixed(2)}× ${r.verdict} · ${r.b.toFixed(1)} ms`));
+      line.title = `${r.name}: ${ours.name} ${r.b.toFixed(2)} ms, SQLite ${r.a.toFixed(2)} ms`;
+      return line;
+    })));
+  }
+  $("bench").replaceChildren(...out, el("p", `${ours.name}, ${num(ours.rows)} orders, ${ours.machine}, measured ${new Date(ours.when).toLocaleDateString("en-GB")}. Bars right of the line are faster, on a log scale. Ours keeps data in memory, so this is not like for like.`, "lead"));
+}
+
+function grid(r) {
+  let sorted = r.rows, column = -1, down = false;
+  const table = el("table"), body = table.createTBody(), head = table.createTHead().insertRow();
+  const numeric = r.rows[0].map((_, i) => r.rows.every(row => row[i] === null || (row[i] !== "" && !isNaN(row[i]))));
+  const fill = () => body.replaceChildren(...sorted.map(row => add(el("tr"), ...row.map((v, i) => el("td", v ?? "NULL", v === null ? "null" : numeric[i] ? "num" : "")))));
+  head.append(...r.columns.map((name, i) => {
+    const th = el("th", "", numeric[i] ? "num" : ""), sort = el("button", name);
+    sort.onclick = () => {
+      down = column === i && !down;
+      column = i;
+      sorted = [...r.rows].sort((x, y) => (down ? -1 : 1) * ((x[i] === null) - (y[i] === null) || (numeric[i] ? x[i] - y[i] : String(x[i]).localeCompare(String(y[i])))));
+      [...head.cells].forEach((cell, j) => cell.firstChild.textContent = r.columns[j] + (j === i ? (down ? " ↓" : " ↑") : ""));
+      fill();
+    };
+    return add(th, sort);
+  }));
+  fill();
+  return add(el("div", "", "scroll"), table);
+}
+
+function csv(r) {
+  const cell = v => v === null ? "" : /[",\n]/.test(v) || v === "" ? `"${v.replaceAll('"', '""')}"` : v;
+  return [r.columns, ...r.rows].map(row => row.map(cell).join(",")).join("\n");
+}
+
+const reads = sql => /^\s*(select|show|with)\b/i.test(sql);
+
+function summary(r) {
+  const found = r.total ? `${num(r.total)} row${r.total === 1 ? "" : "s"}` : reads(r.sql) ? "No rows" : "Done";
+  return `${found} · ${r.ms} ms${r.total > r.rows.length ? ` · showing the first ${num(r.rows.length)}` : ""}`;
+}
+
+function show(r, i, all) {
+  const box = el("div", "", "card");
+  if (all.length > 1) box.append(el("code", r.sql));  // one statement is already in the editor
+  if (r.error) return add(box, el("p", r.error, "note error"));
+  const source = db(), body = el("div");
+  if (r.total) { body.append(grid(r)); box.append(body); }
+  const info = el("span", summary(r));
+  const foot = add(el("div", "", "bar"), info);
+  if (r.total) {
+    const copy = el("button", "Copy CSV");
+    copy.onclick = () => navigator.clipboard.writeText(csv(r)).then(() => copy.textContent = "Copied", () => copy.textContent = "Copy failed");
+    foot.append(copy);
+    if (r.total > r.rows.length && reads(r.sql)) {
+      const more = el("button", "Load more");
+      more.onclick = async () => {
+        more.disabled = true;
+        try {
+          const [next] = await api("/api/query", { sql: r.sql, db: source, start: r.rows.length });
+          if (next.error) throw new Error(next.error);
+          r.rows.push(...next.rows);
+          r.total = next.total;
+          r.ms = next.ms;
+          body.replaceChildren(grid(r));
+          info.textContent = summary(r);
+          if (r.rows.length < r.total) more.disabled = false; else more.remove();
+        } catch (e) {
+          more.disabled = false;
+          info.textContent = e.message;
+        }
+      };
+      foot.append(more);
+    }
+  }
+  return add(box, foot);
+}
+
+const past = () => { try { return JSON.parse(localStorage.getItem("history")) ?? []; } catch { return []; } };
+function recent(sql) {
+  const items = sql ? [sql, ...past().filter(q => q !== sql)].slice(0, 20) : past();
+  try { localStorage.setItem("history", JSON.stringify(items)); } catch {}  // history is best-effort
+  $("history").replaceChildren(new Option("Recent queries", ""), ...items.map(q => new Option(q.replace(/\s+/g, " ").slice(0, 60), q)));
+}
+
+async function run(sql = editor.get()) {
+  if ($("run").disabled) return;
+  $("run").disabled = $("db").disabled = true;
+  try {
+    $("out").replaceChildren(...(await api("/api/query", { sql, db: db() })).map(show));
+    if (sql !== SAMPLE) recent(sql);
+    else examples();
+    await tables();
+  } catch (e) {
+    $("out").replaceChildren(el("p", e.message, "error"));
+  } finally {
+    $("run").disabled = $("db").disabled = false;
+  }
+}
+
+// Both engines' times as bars on one scale, and whether the answers matched.
+function versus(r) {
+  const longest = Math.max(r.ms ?? 0, r.sqlite_ms);
+  const line = (name, ms, cls) => {
+    const bar = el("i", "", cls);
+    bar.style.width = `${(ms ?? 0) / longest * 100}%`;
+    return add(el("div", "", "versus"), el("span", name), add(el("span"), bar), el("span", ms === undefined ? "—" : `${ms.toFixed(2)} ms`));
+  };
+  const verdict = r.unsupported ? `✗ not supported yet: ${r.unsupported}` : !r.same ? "✗ answer DIFFERS from SQLite"
+    : `✓ same answer as SQLite · ${r.ms <= r.sqlite_ms ? `${(r.sqlite_ms / r.ms).toFixed(1)}× faster` : `${(r.ms / r.sqlite_ms).toFixed(1)}× slower`}`;
+  return add(el("div"), line("Bloodrow", r.ms, "ours"), line("SQLite", r.sqlite_ms, ""), el("p", verdict, r.same ? "note" : "note error"));
+}
+
+// The server's rule for compare: one statement, and it must be a SELECT (or WITH).
+function splitSql(sql) {
+  const plain = sql.replace(/('[^']*')|--[^\n]*/g, (m, q) => q || "");
+  return (plain.match(/(?:'[^']*'|[^';]|')+/g) || []).map(s => s.replace(/[\r\n]+/g, " ").trim()).filter(Boolean);
+}
+
+function singleSelect(sql) {
+  const parts = splitSql(sql);
+  return parts.length === 1 && /^(select|with)\b/i.test(parts[0]);
+}
+
+async function compare() {
+  if ($("run").disabled || $("run-evals").disabled) return;  // one request at a time
+  if (!singleSelect(editor.get())) {
+    const only = el("button", "Run on Bloodrow only");
+    only.onclick = () => run();
+    $("out").replaceChildren(add(el("div", "", "card"),
+      add(el("div", "", "bar"), el("span", "Compare needs one SELECT (or WITH) statement. Split the query, or run it on Bloodrow without comparing."), only)));
+    return;
+  }
+  $("run").disabled = $("compare").disabled = $("db").disabled = true;
+  $("out").replaceChildren(el("p", "Running five times on each engine…"));
+  try {
+    const sql = editor.get(), r = await api("/api/compare", { sql, db: db() });
+    const box = add(el("div", "", "card"), versus(r));
+    if (r.rows?.length) box.append(grid(r));
+    if (r.total > r.rows?.length) box.append(el("p", `Showing and sorting the first ${r.rows.length} of ${num(r.total)} rows.`, "note"));
+    $("out").replaceChildren(box);
+    recent(sql);
+  } catch (e) {
+    $("out").replaceChildren(el("p", e.message, "error"));
+  } finally {
+    $("run").disabled = $("compare").disabled = $("db").disabled = false;
+  }
+}
+
+async function runEvals() {
+  const button = $("run-evals"), tiles = el("div", "", "tiles");
+  button.disabled = $("db").disabled = true;
+  const groups = [["Checked questions", suite.questions], ["Everyday SQL support", suite.features]];
+  $("eval-out").replaceChildren(tiles);
+  const passed = [0, 0], done = [0, 0];
+  let faster = 0, timed = 0;
+  try {
+    for (const [g, [title, items]] of groups.entries()) {
+      const box = add(el("div", "", "group"), el("h2", title));
+      $("eval-out").append(box);
+      for (const item of items) {
+        const open = el("button", item.title);
+        open.onclick = async () => {
+          switchTo("query");
+          if (db() !== "real") { $("db").value = "real"; await choose(); }
+          editor.set(item.sql);
+          compare();
+        };
+        const row = add(el("div", "", "eval"), open, el("p", "Running…", "note"));
+        box.append(row);
+        try {
+          const r = await api("/api/compare", { sql: item.sql, db: "real" });
+          row.lastChild.replaceWith(versus(r));
+          passed[g] += r.same === true;
+          if (r.same) { timed++; faster += r.ms <= r.sqlite_ms; }
+        } catch (e) {
+          row.lastChild.replaceWith(el("p", `✗ ${e.message}`, "note error"));
+        }
+        done[g]++;
+        const tile = (name, value, note) => add(el("div", "", "tile"), el("h2", name), el("b", value), el("small", note));
+        tiles.replaceChildren(
+          tile("Questions passed", `${passed[0]} / ${done[0]}`, "same answer as SQLite"),
+          tile("SQL features", `${passed[1]} / ${done[1]}`, "supported and correct"),
+          tile("Faster than SQLite", `${faster} / ${timed}`, "of the queries that passed"));
+      }
+    }
+  } finally {
+    button.disabled = $("db").disabled = false;
+  }
+}
+
+function examples() {
+  const items = db() === "real" ? suite.questions : [
+    { title: "People by city", sql: "SELECT city, COUNT(*) FROM users GROUP BY city ORDER BY city" },
+    { title: "Biggest orders, with names", sql: "SELECT users.name, orders.amount FROM orders JOIN users ON orders.user_id = users.id ORDER BY orders.amount DESC" },
+  ];
+  $("examples").replaceChildren(...items.map(item => {
+    const button = add(el("button"), el("span", item.title), el("small", item.sql));
+    button.onclick = () => { editor.set(item.sql); run(item.sql); $("query").scrollTo({ top: 0 }); };
+    return button;
+  }));
+}
+
+async function choose(init = false) {
+  const real = db() === "real";
+  $("compare").hidden = !real;
+  $("schema-link").href = "/api/schema?db=" + db();
+  if (init) $("out").replaceChildren(el("p", real ? "Opening the real data (about 1.4 million rows, a few seconds)…" : ""));
+  $("tables").replaceChildren();
+  $("db").disabled = true;
+  try {
+    await tables();
+    examples();
+    if (init) {
+      const first = real ? suite.questions[0]?.sql : list.length ? "SELECT city, COUNT(*) FROM users GROUP BY city ORDER BY city" : "";
+      editor.set(first);
+      $("out").replaceChildren();
+      if (first) await run(first);
+    }
+  } finally {
+    $("db").disabled = false;
+  }
+}
+
+async function start() {
+  const names = await api("/api/databases");
+  $("db").replaceChildren(...names.map(n => new Option(NAMES[n], n)));
+  if (names.includes("real")) suite = await api("/api/examples");
+  else document.querySelector('[data-view=evals]').hidden = true;
+  await upgradeEditor().catch(e => console.warn("plain editor:", e.message));
+  await choose(true);
+}
+
+function switchTo(name) {
+  for (const button of document.querySelectorAll("nav button")) {
+    const on = button.dataset.view === name;
+    button.setAttribute("aria-pressed", on);
+    $(button.dataset.view).hidden = !on;
+  }
+  if (name === "schema") diagram();
+  if (name === "bench") benchmarks().catch(e => $("bench").replaceChildren(el("p", e.message, "error")));
+}
+
+for (const button of document.querySelectorAll("nav button")) button.onclick = () => switchTo(button.dataset.view);
+$("run").onclick = () => run();
+$("sample").onclick = () => run(SAMPLE);
+$("history").onchange = e => { const q = e.target.value; e.target.value = ""; if (q) { editor.set(q); run(q); } };
+// Capture, so the editor does not also insert a line.
+$("editor").addEventListener("keydown", e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); e.stopPropagation(); run(); } }, true);
+addEventListener("resize", () => { if (!$("schema").hidden) diagram(); });
+recent();
+$("compare").onclick = compare;
+$("run-evals").onclick = runEvals;
+$("db").onchange = () => choose().catch(e => $("out").replaceChildren(el("p", e.message, "error")));
+$("copy-agent").onclick = async () => {
+  const b = $("copy-agent");
+  try {
+    const r = await fetch("/docs.md?db=" + db());
+    await navigator.clipboard.writeText(await r.text());
+    b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy as text", 1200);
+  } catch { b.textContent = "Copy failed"; setTimeout(() => b.textContent = "Copy as text", 1200); }
+};
+start().catch(e => $("out").replaceChildren(el("p", e.message, "error")));
+</script>
+</html>

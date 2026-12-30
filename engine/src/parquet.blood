@@ -1,0 +1,499 @@
+namespace bloodrow
+
+// Parquet files, for handing tables to and from other tools. Format: github.com/apache/parquet-format.
+// Writes one zstd page per column for every GROUP rows. Reads flat files of numbers, booleans and text
+// in the encodings and compressions common writers use, and refuses the rest rather than guess.
+
+const MAGIC: str = "PAR1"
+const GROUP: u64 = 100_000
+/// A page's size must fit 31 bits, so long text ends a group early.
+const FULL: u64 = 67_108_864
+/// Refuses a page that claims to open to more than this.
+const PAGE_MAX: u64 = 1_073_741_824
+
+// ---------- Thrift's compact form, which Parquet uses for its headers ----------
+
+enum Thrift {
+    Int { v: i64 }
+    Bytes { v: Vec<u8> }
+    List { v: Vec<Thrift> }
+    Struct { v: Vec<(i64, Thrift)> }
+}
+
+/// Field ids are always under 16 apart here, so each takes one byte.
+fn field(mut out: std.bytes.Bytes, gap: u8, kind: u8) { out.push_byte(gap * 16 + kind) }
+fn field_int(mut out: std.bytes.Bytes, gap: u8, v: u64) { field(mut out, gap, 6); put_varint(mut out, v * 2) }
+fn field_i32(mut out: std.bytes.Bytes, gap: u8, v: u64) { field(mut out, gap, 5); put_varint(mut out, v * 2) }
+fn field_list(mut out: std.bytes.Bytes, gap: u8, kind: u8, n: u64) {
+    field(mut out, gap, 9)
+    if n < 15 { out.push_byte(n.to_u8() * 16 + kind) } else { out.push_byte(240 + kind); put_varint(mut out, n) }
+}
+fn text(mut out: std.bytes.Bytes, s: str) { put_varint(mut out, s.len()); out.push_str(s) }
+
+fn Decoder.thrift(mut d: Decoder, kind: u8, depth: u64) -> Thrift fails { Damaged } {
+    if depth > 32 { fail Damaged { why: "Parquet header is nested too deeply" } }
+    match kind {
+        1 => .Int(1),
+        2 => .Int(0),
+        3 => .Int(d.u8()?.to_i64()),
+        4 | 5 | 6 => .Int(unzigzag(d.varint()?)),
+        7 => .Int(d.u64()?.to_i64()),
+        8 => { let n = d.varint()?; .Bytes(d.bytes(n)?) }
+        9 | 10 => {
+            let head = d.u8()?
+            let n = (head / 16).to_u64()
+            if n == 15 { n = d.varint()? }
+            let of = head % 16
+            let v: Vec<Thrift> = []
+            for _i in 0..n {
+                // In a list a boolean is a whole byte.
+                v.push(if of == 1 || of == 2 { .Int(if d.u8()? == 1 { 1 } else { 0 }) } else { d.thrift(of, depth + 1)? })
+            }
+            .List(move v)
+        }
+        12 => {
+            let v: Vec<(i64, Thrift)> = []
+            let id: i64 = 0
+            while true {
+                let head = d.u8()?
+                if head == 0 { break }
+                id = if head / 16 == 0 { unzigzag(d.varint()?) } else { id.wrapping_add((head / 16).to_i64()) }
+                v.push((id, d.thrift(head % 16, depth + 1)?))
+            }
+            .Struct(move v)
+        }
+        _ => fail Damaged { why: "Parquet header holds an unknown type" },
+    }
+}
+
+fn Thrift.get(t: Thrift, id: i64) -> Option<view Thrift> {
+    if t is .Struct(v) { for i in 0..v.len() { if v[i].0 == id { return .Some(v[i].1) } } }
+    .None
+}
+fn Thrift.int(t: Thrift, id: i64) -> Option<i64> {
+    let f = t.get(id)
+    if f is .Some(x) && x is .Int(v) { .Some(v) } else { .None }
+}
+/// A field that must be there and cannot be negative.
+fn Thrift.need(t: Thrift, id: i64) -> u64 fails { Damaged } {
+    let v = t.int(id) ?? -1
+    if v < 0 { fail Damaged { why: "Parquet header lacks a number" } }
+    v.to_u64()
+}
+fn Thrift.items(t: Thrift, id: i64) -> view Vec<Thrift> fails { Damaged } {
+    let f = t.get(id)
+    if f is .Some(x) && x is .List(v) { return v }
+    fail Damaged { why: "Parquet header lacks a list" }
+}
+
+// ---------- export ----------
+
+struct Column { levels: std.bytes.Bytes, run: u64, set: bool, values: std.bytes.Bytes }
+
+/// Which rows hold a value, as runs of yes or no.
+fn Column.end_run(mut c: Column) {
+    if c.run > 0 { put_varint(mut c.levels, c.run * 2); c.levels.push_byte(if c.set { 1 } else { 0 }) }
+    c.run = 0
+}
+
+fn blank(n: u64) -> Vec<Column> {
+    let v: Vec<Column> = []
+    for _i in 0..n { v.push(Column { levels: std.bytes.Bytes.new(), run: 0, set: true, values: std.bytes.Bytes.new() }) }
+    v
+}
+
+/// Writes the pages of one row group and adds its entry to the footer.
+fn end_group(t: Table, mut cols: Vec<Column>, rows: u64, mut out: std.bytes.Bytes, mut footer: std.bytes.Bytes) {
+    let n = cols.len()
+    let entry = std.bytes.Bytes.new()
+    let total: u64 = 0
+    field_list(mut entry, 1, 12, n)
+    for i in 0..n {
+        cols[i].end_run()
+        let page = std.bytes.Bytes.new()
+        page.push_u32_le(cols[i].levels.len().to_u32())
+        page.push_bytes(cols[i].levels.view_of())
+        page.push_bytes(cols[i].values.view_of())
+        let z = std.compress.zstd.compress(page.view_of())
+        let at = out.len()
+        // Page header: a data page, its sizes, then its rows, PLAIN values and RLE levels.
+        field_i32(mut out, 1, 0)
+        field_i32(mut out, 1, page.len())
+        field_i32(mut out, 1, z.len())
+        field(mut out, 2, 12)
+        field_i32(mut out, 1, rows)
+        field_i32(mut out, 1, 0)
+        field_i32(mut out, 1, 3)
+        field_i32(mut out, 1, 3)
+        out.push_byte(0)
+        out.push_byte(0)
+        let head = out.len() - at
+        out.push_bytes(z)
+        total += head + page.len()
+
+        field_int(mut entry, 2, at)
+        field(mut entry, 1, 12)
+        field_i32(mut entry, 1, match t.cols[i].ty { .Integer => 2, .Real => 5, .Text => 6 })
+        field_list(mut entry, 1, 5, 2)
+        put_varint(mut entry, 0)
+        put_varint(mut entry, 6)
+        field_list(mut entry, 1, 8, 1)
+        text(mut entry, t.cols[i].name)
+        field_i32(mut entry, 1, 6)
+        field_int(mut entry, 1, rows)
+        field_int(mut entry, 1, head + page.len())
+        field_int(mut entry, 1, head + z.len())
+        field_int(mut entry, 2, at)
+        entry.push_byte(0)
+        entry.push_byte(0)
+    }
+    footer.push_bytes(entry.view_of())
+    field_int(mut footer, 1, total)
+    field_int(mut footer, 1, rows)
+    footer.push_byte(0)
+    cols = blank(n)
+}
+
+/// The whole table as a Parquet file. A hidden row key is not part of it.
+pub fn Db.to_parquet(db: Db, table: str) -> std.bytes.Bytes fails { SqlError } {
+    let t = db.tables[db.table(table)?]
+    let out = std.bytes.Bytes.new()
+    out.push_str(MAGIC)
+    let groups = std.bytes.Bytes.new()
+    let made: u64 = 0
+    let rows: u64 = 0
+    let cols = blank(t.cols.len())
+    t.rows.for_each { _id, row =>
+        let full = false
+        for i in 0..row.len() {
+            let set = !(row[i] is .Null)
+            if cols[i].set != set { cols[i].end_run(); cols[i].set = set }
+            cols[i].run += 1
+            match row[i] {
+                .Null => {}
+                .Int(x) => cols[i].values.push_u64_le(x.to_u64()),
+                .Real(x) => cols[i].values.push_u64_le(x.to_bits()),
+                .Text(s) => put_str(mut cols[i].values, s),
+            }
+            if cols[i].values.len() >= FULL { full = true }
+        }
+        rows += 1
+        if full || rows == GROUP {
+            end_group(t, mut cols, rows, mut out, mut groups)
+            made += 1
+            rows = 0
+        }
+    }
+    if rows > 0 { end_group(t, mut cols, rows, mut out, mut groups); made += 1 }
+
+    let at = out.len()
+    field_i32(mut out, 1, 1)
+    field_list(mut out, 1, 12, t.cols.len() + 1)
+    field(mut out, 4, 8)
+    text(mut out, "schema")
+    field_i32(mut out, 1, t.cols.len())
+    out.push_byte(0)
+    for c in t.cols {
+        field_i32(mut out, 1, match c.ty { .Integer => 2, .Real => 5, .Text => 6 })
+        field_i32(mut out, 2, 1)
+        field(mut out, 1, 8)
+        text(mut out, c.name)
+        // UTF8, in the old spelling and the new.
+        if c.ty == .Text { field_i32(mut out, 2, 0); field(mut out, 4, 12); field(mut out, 1, 12); out.push_byte(0); out.push_byte(0) }
+        out.push_byte(0)
+    }
+    field_int(mut out, 1, t.rows.len())
+    field_list(mut out, 1, 12, made)
+    out.push_bytes(groups.view_of())
+    field(mut out, 2, 8)
+    text(mut out, "bloodrow")
+    out.push_byte(0)
+    out.push_u32_le((out.len() - at).to_u32())
+    out.push_str(MAGIC)
+    out
+}
+
+// ---------- import ----------
+
+struct Source { name: str, physical: i64, optional: bool, ty: Type }
+
+/// What a column becomes here, or an error where its numbers would be misread, as dates would.
+fn source(e: Thrift) -> Source fails { SqlError, Damaged } {
+    let f = e.get(4)
+    let .Some(.Bytes(raw)) = f else { fail Damaged { why: "Parquet column has no name" } }
+    let name: str = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail Damaged { why: "Parquet column name is not UTF-8" } }
+    if !is_name(name) { fail err("column '$name' needs a plain name: letters, digits and _") }
+    if (e.int(5) ?? 0) > 0 || e.int(3) == .Some(2) { fail err("column $name is nested, which Bloodrow cannot hold") }
+    let physical = e.int(1) ?? -1
+    let old = e.int(6) ?? 0
+    let plain = old == 0 || old == 4 || old == 11 || old == 12 || (old >= 15 && old <= 19)
+    let logical = e.get(10)
+    if logical is .Some(l) {
+        let known = l.get(1).is_some() || l.get(4).is_some() || l.get(10).is_some() || l.get(11).is_some() || l.get(12).is_some()
+        if !known { plain = false }
+        let number = l.get(10)
+        if number is .Some(x) && x.int(2) == .Some(0) && (x.int(1) ?? 64) >= 32 { plain = false }
+    }
+    if !plain || physical < 0 || physical == 3 || physical > 6 {
+        fail err("column $name has a type Bloodrow cannot hold, such as a date, decimal or unsigned number; convert it to a number or text first")
+    }
+    let ty: Type = if physical <= 2 { .Integer } else if physical <= 5 { .Real } else { .Text }
+    Source { name: name.clone(), physical, optional: e.int(3) == .Some(1), ty }
+}
+
+pub fn is_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || is_digit(b[0]) { return false }
+    for c in b { if !is_word(c) { return false } }
+    true
+}
+
+fn unsnappy(d: [u8], len: u64) -> Vec<u8> fails { Damaged } {
+    let r = Decoder { r: std.bytes.Reader.new(d) }
+    if r.varint()? != len { fail Damaged { why: "Parquet page has the wrong length" } }
+    let out: Vec<u8> = []
+    while r.r.remaining() > 0 {
+        let tag = r.u8()?.to_u64()
+        let kind = tag % 4
+        let n = tag / 4 + 1
+        if kind == 0 {
+            if n > 60 {
+                let size: u64 = 0
+                for i in 0..n - 60 { size += r.u8()?.to_u64() << (8 * i) }
+                n = size + 1
+            }
+            let v = r.r.take(n)
+            let .Some(b) = v else { fail Damaged { why: "short Parquet page" } }
+            if out.len() + n > len { fail Damaged { why: "Parquet page has the wrong length" } }
+            for x in b { out.push(x) }
+        } else {
+            let back: u64 = 0
+            if kind == 1 { n = tag / 4 % 8 + 4; back = tag / 32 * 256 + r.u8()?.to_u64() }
+            else if kind == 2 { back = r.u8()?.to_u64(); back += r.u8()?.to_u64() * 256 }
+            else { back = r.u32()? }
+            if back == 0 || back > out.len() || out.len() + n > len { fail Damaged { why: "Parquet page points outside itself" } }
+            for _i in 0..n { let b = out[out.len() - back]; out.push(b) }
+        }
+    }
+    if out.len() != len { fail Damaged { why: "Parquet page has the wrong length" } }
+    out
+}
+
+fn open_page(z: [u8], codec: i64, len: u64) -> Vec<u8> fails { SqlError, Damaged } {
+    if len > PAGE_MAX { fail err("a Parquet page is over 1 GB") }
+    let raw: Option<Vec<u8>> = match codec {
+        0 => .Some(z.to_vec()),
+        1 => .Some(unsnappy(z, len)?),
+        2 => try std.compress.gzip.decompress(z, len),
+        6 => try std.compress.zstd.decompress(z, len),
+        _ => fail err("this Parquet file's compression is not supported; use snappy, gzip, zstd or none"),
+    }
+    let .Some(v) = move raw else { fail Damaged { why: "Parquet page does not open" } }
+    if v.len() != len { fail Damaged { why: "Parquet page has the wrong length" } }
+    v
+}
+
+/// Small whole numbers, stored as a mix of runs and packed bits.
+fn Decoder.hybrid(mut d: Decoder, width: u64, n: u64) -> Vec<u64> fails { Damaged } {
+    if width > 32 { fail Damaged { why: "Parquet numbers are too wide" } }
+    let out: Vec<u64> = []
+    while out.len() < n {
+        let head = d.varint()?
+        if head % 2 == 0 {
+            let v: u64 = 0
+            for i in 0..(width + 7) / 8 { v += d.u8()?.to_u64() << (8 * i) }
+            for _i in 0..std.num.min(head / 2, n - out.len()) { out.push(v) }
+            if head == 0 { fail Damaged { why: "empty run in a Parquet page" } }
+        } else {
+            let bits: u64 = 0
+            let have: u64 = 0
+            if width == 0 { while out.len() < n { out.push(0) }; break }
+            // Writers may leave out the unused end of the last pack.
+            for _i in 0..head / 2 {
+                for _k in 0..8u64 {
+                    while have < width {
+                        if d.r.remaining() == 0 && out.len() >= n { return out }
+                        bits += d.u8()?.to_u64() << have
+                        have += 8
+                    }
+                    if out.len() < n { out.push(bits % (1u64 << width)) }
+                    bits = bits >> width
+                    have -= width
+                }
+                if out.len() >= n && d.r.remaining() == 0 { return out }
+            }
+        }
+    }
+    out
+}
+
+fn Decoder.plain(mut d: Decoder, s: Source, n: u64) -> Vec<Value> fails { SqlError, Damaged } {
+    let out: Vec<Value> = []
+    if s.physical == 0 {
+        let byte: u8 = 0
+        for i in 0..n {
+            if i % 8 == 0 { byte = d.u8()? }
+            out.push(.Int((byte % 2).to_i64()))
+            byte = byte / 2
+        }
+        return out
+    }
+    for _i in 0..n {
+        out.push(match s.physical {
+            1 => { let v = d.r.i32_le(); let .Some(x) = v else { fail Damaged { why: "short Parquet page" } }; .Int(x.to_i64()) }
+            2 => .Int(d.u64()?.to_i64()),
+            4 => .Real(finite(std.f32.from_bits(d.u32()?.to_u32()).to_f64(), s)?),
+            5 => .Real(finite(std.f64.from_bits(d.u64()?), s)?),
+            _ => .Text(d.text()?),
+        })
+    }
+    out
+}
+
+fn finite(x: f64, s: Source) -> f64 fails { SqlError } {
+    if !x.is_finite() { fail err("column ${s.name} holds NaN or infinity, which Bloodrow does not store") }
+    x
+}
+
+/// One column of one row group.
+fn read_column(file: [u8], s: Source, meta: Thrift) -> Vec<Value> fails { SqlError, Damaged } {
+    let codec = meta.int(4) ?? 0
+    let total = meta.need(5)?
+    let at = meta.need(9)?
+    let first = meta.int(11) ?? 0
+    if first > 0 && first.to_u64() < at { at = first.to_u64() }
+    if at > file.len() { fail Damaged { why: "Parquet column lies outside the file" } }
+    let d = Decoder { r: std.bytes.Reader.new(file[at..file.len()]) }
+    let words: Vec<Value> = []
+    let out: Vec<Value> = []
+    while out.len() < total {
+        let head = d.thrift(12, 0)?
+        let kind = head.need(1)?
+        let len = head.need(2)?
+        let packed = head.need(3)?
+        let z = d.bytes(packed)?
+        if kind == 2 {
+            let h = head.get(7)
+            let .Some(dict) = h else { fail Damaged { why: "Parquet page lacks its header" } }
+            let page = Decoder { r: std.bytes.Reader.new(open_page(z, codec, len)?) }
+            words = page.plain(s, dict.need(1)?)?
+            continue
+        }
+        if kind != 0 && kind != 3 { continue }
+        let h = head.get(if kind == 0 { 5 } else { 8 })
+        let .Some(info) = h else { fail Damaged { why: "Parquet page lacks its header" } }
+        let n = info.need(1)?
+        if n == 0 || n > total - out.len() { fail Damaged { why: "Parquet page has the wrong number of rows" } }
+        let encoding = info.need(if kind == 0 { 2 } else { 4 })?
+        let levels: Vec<u64> = []
+        let body: Vec<u8> = []
+        if kind == 0 {
+            body = open_page(z, codec, len)?
+        } else {
+            // Version 2 pages keep the levels outside the compressed part.
+            let skip = info.need(5)?
+            if info.need(6)? != 0 || skip > z.len() || skip > len { fail Damaged { why: "Parquet page has bad levels" } }
+            if s.optional {
+                let l = Decoder { r: std.bytes.Reader.new(z[0..skip]) }
+                levels = l.hybrid(1, n)?
+            }
+            // With no values at all, some writers leave the compressed form of nothing and others leave nothing.
+            if len > skip { body = open_page(z[skip..z.len()], if info.int(7) == .Some(0) { 0 } else { codec }, len - skip)? }
+        }
+        let v = Decoder { r: std.bytes.Reader.new(body) }
+        if kind == 0 && s.optional {
+            let size = v.u32()?
+            let l = Decoder { r: std.bytes.Reader.new(v.bytes(size)?) }
+            levels = l.hybrid(1, n)?
+        }
+        let held = n
+        if s.optional { held = 0; for x in levels { held += x } }
+        let values: Vec<Value> = []
+        if encoding == 0 {
+            values = v.plain(s, held)?
+        } else if encoding == 2 || encoding == 8 {
+            if held > 0 {
+                let width = v.u8()?.to_u64()
+                for k in v.hybrid(width, held)? {
+                    if k >= words.len() { fail Damaged { why: "Parquet page points outside its dictionary" } }
+                    values.push(words[k].clone())
+                }
+            }
+        } else if encoding == 3 && s.physical == 0 {
+            if held > 0 {
+                let _ = v.u32()?
+                for k in v.hybrid(1, held)? { values.push(.Int(k.to_i64())) }
+            }
+        } else {
+            fail err("column ${s.name} uses a Parquet encoding that is not supported; write it with plain or dictionary encoding")
+        }
+        if !s.optional { for x in move values { out.push(move x) }; continue }
+        let next: u64 = 0
+        for x in levels {
+            if x == 1 { out.push(values[next].clone()); next += 1 } else { out.push(.Null) }
+        }
+    }
+    out
+}
+
+/// Adds the file's rows to `table`, matching columns by name, and creates the table if there is none.
+/// The caller commits. After an error the database in memory must be thrown away.
+pub fn Db.from_parquet(mut db: Db, table: str, file: [u8]) -> u64 fails { SqlError, Damaged } {
+    let size = file.len()
+    if size < 12 || !file[0..4].eq(MAGIC) || !file[size - 4..size].eq(MAGIC) { fail err("not a Parquet file") }
+    let tail = Decoder { r: std.bytes.Reader.new(file[size - 8..size]) }
+    let foot = tail.u32()?
+    if foot > size - 12 { fail Damaged { why: "Parquet footer is longer than the file" } }
+    let f = Decoder { r: std.bytes.Reader.new(file[size - 8 - foot..size - 8]) }
+    let meta = f.thrift(12, 0)?
+    let schema = meta.items(2)?
+    if schema.is_empty() || (schema[0].int(5) ?? 0) != schema.len().to_i64() - 1 { fail err("this Parquet file has nested columns, which Bloodrow cannot hold") }
+    let from: Vec<Source> = []
+    for i in 1..schema.len() { from.push(source(schema[i])?) }
+
+    if !is_name(table) { fail err("a table needs a plain name: letters, digits and _") }
+    let there = false
+    for t in db.tables { if same(t.name, table) { there = true } }
+    if !there {
+        let cols: Vec<ColDef> = []
+        let not_null: Vec<bool> = []
+        let defaults: Vec<Option<Expr>> = []
+        for s in from {
+            for c in cols { if same(c.name, s.name) { fail err("two columns are called ${s.name}") } }
+            cols.push(ColDef { name: s.name.clone(), ty: s.ty })
+            not_null.push(false)
+            defaults.push(.None)
+        }
+        let ignored = std.bytes.Bytes.new()
+        db.run(.CreateTable { name: table.clone(), cols, pk: .None, not_null, uniques: [], defaults, checks: [], fks: [], if_new: false }, mut ignored)?
+    }
+    let ti = db.table(table)?
+    let to: Vec<u64> = []
+    for s in from {
+        let k = db.tables[ti].col(s.name)?
+        if to.contains(k) { fail err("two columns are called ${s.name}") }
+        to.push(k)
+    }
+    let mark = db.undo.len()
+    let added: u64 = 0
+    for g in meta.items(4)? {
+        let n = g.need(3)?
+        let chunks = g.items(1)?
+        if chunks.len() != from.len() { fail Damaged { why: "Parquet row group lacks a column" } }
+        let cols: Vec<Vec<Value>> = []
+        for i in 0..from.len() {
+            let m = chunks[i].get(3)
+            let .Some(info) = m else { fail Damaged { why: "Parquet column has no details" } }
+            cols.push(read_column(file, from[i], info)?)
+            if cols[i].len() != n { fail Damaged { why: "Parquet columns differ in length" } }
+        }
+        for r in 0..n {
+            let row = db.tables[ti].blank()
+            for i in 0..to.len() { row[to[i]] = fit(cols[i][r].clone(), db.tables[ti].cols[to[i]])? }
+            db.insert_row(ti, move row)?
+            added += 1
+        }
+    }
+    db.check_rules(ti, mark)?
+    added
+}

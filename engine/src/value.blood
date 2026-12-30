@@ -1,0 +1,91 @@
+namespace bloodrow
+
+/// Why a statement was refused. Nothing it did is kept.
+@derive(Show)
+pub struct SqlError { msg: str }
+
+pub enum Value {
+    Null
+    Int { v: i64 }
+    Real { v: f64 }
+    Text { v: str }
+}
+
+@derive(Copy, Eq)
+pub enum Type { Integer, Real, Text }
+
+priv fn order_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Exact even where an i64 does not fit an f64.
+priv fn order_int_real(a: i64, b: f64) -> Ordering {
+    if b >= 9223372036854775808.0 { return .Less }
+    if b < -9223372036854775808.0 { return .Greater }
+    let whole = b.to_i64()
+    if a < whole { return .Less }
+    if a > whole { return .Greater }
+    order_f64(whole.to_f64(), b)
+}
+
+priv fn flip(o: Ordering) -> Ordering {
+    match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+}
+
+/// NULL first, then numbers, then text by bytes. This is the sort and index order.
+pub fn order(a: Value, b: Value) -> Ordering {
+    match a {
+        .Null => match b { .Null => .Equal, _ => .Less },
+        .Int(x) => match b {
+            .Null => .Greater,
+            .Int(y) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+            .Real(y) => order_int_real(x, y),
+            .Text(_) => .Less,
+        },
+        .Real(x) => match b {
+            .Null => .Greater,
+            .Int(y) => flip(order_int_real(y, x)),
+            .Real(y) => order_f64(x, y),
+            .Text(_) => .Less,
+        },
+        .Text(x) => match b { .Text(y) => std.bytes.cmp(x, y), _ => .Greater },
+    }
+}
+
+impl Ord for Value {
+    fn cmp(a: Value, b: Value) -> Ordering { order(a, b) }
+    fn unordered(_v: Value) -> bool { false }
+}
+
+/// Appends the text form the line protocol uses.
+pub fn print_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Null => out.push_str("\\N"),
+        .Int(x) => out.push_i64(x),
+        .Real(x) => out.push_str("$x"),
+        .Text(s) => {
+            let b: [u8] = s
+            for c in b {
+                if c == '\\' { out.push_str("\\\\") }
+                else if c == '\t' { out.push_str("\\t") }
+                else if c == '\n' { out.push_str("\\n") }
+                else { out.push_byte(c) }
+            }
+        }
+    }
+}
+
+// ---------- bytes on disk ----------
+pub fn put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+pub fn put_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Null => out.push_byte(0),
+        .Int(x) => { out.push_byte(1); out.push_u64_le(x.to_u64()) }
+        .Real(x) => { out.push_byte(2); out.push_u64_le(x.to_bits()) }
+        .Text(s) => { out.push_byte(3); put_str(mut out, s) }
+    }
+}

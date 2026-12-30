@@ -1,0 +1,7 @@
+Package {
+    name: "bloodrow"
+    version: "0.1.0"
+    entry: "bloodrow.main"
+    toolchain: "0.0.26"
+    caps: [.Fs, .Env, .Stdio]
+}
